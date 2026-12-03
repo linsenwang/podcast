@@ -33,6 +33,7 @@
   --accent-active: #3d78e8;
   --space-inline: 10px;
   --ep-drawer-w: 64px;     /* 行尾右侧抽屉的宽度（「完播」按钮藏在里面） */
+  --ep-left-w: calc(var(--ep-drawer-w) * 2);  /* 左侧两个按钮横排，每个和右侧一样宽 */
   --btn-height: 36px;
   --main-font-size: 15px;
   --dim-font-size: 10px;
@@ -238,6 +239,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ico-add { width: 16px; height: 16px; --ico: url(icons/add.svg); }
 .ico-filter { --ico: url(icons/filter_list.svg); }
 .ico-expand { --ico: url(icons/arrow_drop_down.svg); }
+.ico-pin { --ico: url(icons/push_pin.svg); }
+.ico-done-all { --ico: url(icons/done_all.svg); }
 /* 主题按钮按当前模式换图标：auto=自动、light=太阳、dark=月亮 */
 .ico-auto { --ico: url(icons/brightness_auto.svg); }
 .ico-light { --ico: url(icons/light_mode.svg); }
@@ -390,8 +393,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
   padding-bottom: var(--player-h);
 }
 
-/* 一行 = 一条可横向拉动的轨道：前面是正常内容，后面是右侧抽屉。
-   抽屉平时收在右边屏幕外，向左拉（或键盘 Tab 到完播按钮）才露出来。 */
+/* 一行 = 一条可横向拉动的轨道：中间是正常内容，左右各有一个抽屉。
+   抽屉平时收在屏幕外，向右拉露出左侧的「置顶 / 已读本节目」，向左拉露出
+   右侧的「完播」。 */
 .ep {
   position: relative;
   overflow: hidden;
@@ -403,6 +407,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   -webkit-touch-callout: none;
 }
 .ep-track {
+  position: relative;
   display: flex;
   transition: transform .22s cubic-bezier(.2, .8, .2, 1);
 }
@@ -418,7 +423,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   /* border-bottom: 1px solid var(--line); */
   min-height: 72px;
 }
-.ep.open .ep-track { transform: translateX(calc(-1 * var(--ep-drawer-w))); }
+.ep.open-right .ep-track { transform: translateX(calc(-1 * var(--ep-drawer-w))); }
+.ep.open-left .ep-track { transform: translateX(var(--ep-left-w)); }
 /* 正在播的那行：从透明渐变到 --playing，顶部和相邻行衔接得自然些 */
 /* .ep.playing { background: linear-gradient(to bottom, transparent, var(--playing)); border-radius: 0 0 16px 16px;} */
 /* .ep.playing { background: var(--playing); border-radius: 0 0 16px 16px;} */
@@ -453,9 +459,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ep-bar { height: 2px; background: var(--track); border-radius: 2px; margin-top: 7px; overflow: hidden; }
 .ep-bar > i { display: block; height: 100%; background: var(--accent); }
 
-/* 抽屉本身：露出后才看得到「完播」按钮 */
+/* 抽屉本身：露出后才看得到「完播」按钮。绝对定位挂在轨道两侧，不参与
+   100% 内容的排版，轨道的位移才只需要一个抽屉的宽度。 */
 .ep-drawer {
-  flex: 0 0 var(--ep-drawer-w);
+  position: absolute;
+  left: 100%;
+  top: 0;
+  bottom: 0;
+  width: var(--ep-drawer-w);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -476,6 +487,74 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ep-done:active { background: var(--pressed); }
 .ep-done[aria-pressed="true"] { color: var(--accent); }
 .ep-drawer .ico-check { width: 18px; height: 18px; }
+
+/* 左侧抽屉：「置顶」「全读」两个按钮横排，每个宽度与右侧「完播」一致 */
+.ep-left-drawer {
+  position: absolute;
+  right: 100%;
+  top: 0;
+  bottom: 0;
+  width: var(--ep-left-w);
+  display: flex;
+  background: var(--panel2);
+}
+.ep-left-drawer > button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  border: none;
+  color: var(--fg);
+  padding: 0;
+  font: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ep-left-drawer > button:active { filter: brightness(.9); }
+.ep-left-drawer .ico { width: 18px; height: 18px; }
+/* 橙黄底配深色字、紫底配白字，两种主题下都够对比 */
+.ep-pin { background: #f2a93b; color: #221a08; }
+.ep-pin[aria-pressed="true"] { background: #d98d20; }
+.ep-readall { background: #8558e8; color: #fff; }
+
+/* 列表里给被置顶的单集加一个小别针，说明它为什么排在最前 */
+.ep-pin-mark {
+  width: 10px;
+  height: 10px;
+  margin-right: 3px;
+  vertical-align: -1px;
+  color: var(--dim);
+}
+
+/* 「最近完播」顶部的批量已读撤回条：只在刚批量标过之后出现 */
+.undo-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 8px var(--space-inline) 2px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  background: var(--panel2);
+  font-size: var(--main-font-size);
+}
+.undo-banner .undo-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.undo-banner .undo-btn {
+  flex: 0 0 auto;
+  border: none;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  padding: 5px 12px;
+  font: inherit;
+}
+.undo-banner .undo-btn:active { background: var(--accent-active); }
 
 .sentinel { height: 1px; }
 

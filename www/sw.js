@@ -28,6 +28,8 @@ const SHELL = [
   './icons/add.svg',
   './icons/arrow_drop_down.svg',
   './icons/filter_list.svg',
+  './icons/push_pin.svg',
+  './icons/done_all.svg',
   './icons/brightness_auto.svg',
   './icons/light_mode.svg',
   './icons/dark_mode.svg',

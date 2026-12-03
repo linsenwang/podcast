@@ -50,7 +50,7 @@ function writeLS(key, val) {
 }
 
 let settings = Object.assign(
-  { hideFinished: true, sortDesc: true, feed: '', speed: DEFAULT_SPEED, speeds: null, speedsRev: 1, theme: 'auto', doneView: false },
+  { hideFinished: true, sortDesc: true, feed: '', speed: DEFAULT_SPEED, speeds: null, speedsRev: 1, theme: 'auto', doneView: false, pinned: [] },
   readLS(LS_SETTINGS, {})
 );
 // 兜住历史数据 / 手改坏的值
@@ -58,6 +58,9 @@ if (!Array.isArray(settings.speeds) || !settings.speeds.length) settings.speeds 
 settings.speedsRev = Number(settings.speedsRev) || 1;
 if (THEMES.indexOf(settings.theme) < 0) settings.theme = 'auto';
 if (!(settings.speed > 0)) settings.speed = DEFAULT_SPEED;
+settings.pinned = Array.isArray(settings.pinned)
+  ? settings.pinned.filter((id) => typeof id === 'string' && id.indexOf('/') > 0)
+  : [];
 
 let progress = readLS(LS_PROGRESS, {}) || {};
 // 倍速预设的版本/时间：优先用逻辑版本（和进度用同一个时钟），时间只作老数据的兜底
@@ -385,7 +388,8 @@ let rendered = 0;
 let current = null;      // 正在播放的条目
 let refreshing = false;
 const bars = new Map();  // 单集 id -> 进度条 <i>
-let openRow = null;      // 右侧抽屉展开着的那一行（同时只允许一行）
+let openRow = null;      // 左右抽屉展开着的那一行（同时只允许一行）
+let readAllUndo = null;  // 最近一次「已读本节目」的批次，供「最近完播」撤回
 
 /* ================= 小工具 ================= */
 function fmtDur(sec) {
@@ -600,23 +604,34 @@ function visibleEpisodes() {
     // 按"完播时间"倒序 —— 这个视图的用途就是点错了能立刻翻到、撤回
     out.sort((a, b) => (b.c - a.c) || (b.e.p - a.e.p));
   } else {
-    out.sort((a, b) => (settings.sortDesc ? b.e.p - a.e.p : a.e.p - b.e.p));
+    // 置顶的是单集：被置顶的那几集排在最前（顺序按置顶先后），其余按发布时间排
+    const pinRank = (it) => {
+      const i = settings.pinned.indexOf(it.id);
+      return i < 0 ? Infinity : i;
+    };
+    out.sort((a, b) => {
+      const pa = pinRank(a), pb = pinRank(b);
+      if (pa !== pb) return pa - pb;
+      return settings.sortDesc ? b.e.p - a.e.p : a.e.p - b.e.p;
+    });
   }
   return out;
 }
 
-/* 行内右侧抽屉：默认收在屏幕外，「标记完播」藏在那里，向左拉一下才露出来。
-   竖直方向完全交给列表滚动（.ep 上的 touch-action: pan-y），只有横向位移明显
-   大于竖直时才接管手势，免得一碰就把列表锁死。 */
+/* 行内左右抽屉：默认都收在屏幕外。向右拉露出「置顶 / 已读本节目」，
+   向左拉露出「标记完播」。竖直方向完全交给列表滚动（.ep 上的
+   touch-action: pan-y），只有横向位移明显大于竖直时才接管手势，免得一碰
+   就把列表锁死。 */
 const DRAWER_SLOP = 8;   // 超过这个位移才判断方向，手抖不算
 
-function setRowOpen(row, open) {
+function setRowOpen(row, side) {
   if (!row) return;
   const track = row.querySelector('.ep-track');
-  if (track) track.style.transform = '';   // 去掉拖动时的行内位移，交回 CSS 的 .ep.open
-  row.classList.toggle('open', open);
-  if (open) {
-    if (openRow && openRow !== row) setRowOpen(openRow, false);
+  if (track) track.style.transform = '';   // 去掉拖动时的行内位移，交回 CSS 的开合类
+  row.classList.toggle('open-left', side === 'left');
+  row.classList.toggle('open-right', side === 'right');
+  if (side) {
+    if (openRow && openRow !== row) setRowOpen(openRow, null);
     openRow = row;
   } else if (openRow === row) {
     openRow = null;
@@ -626,29 +641,40 @@ function setRowOpen(row, open) {
 function attachRowDrawer(row, it) {
   const track = row.querySelector('.ep-track');
   const done = row.querySelector('.ep-done');
-  const drawerWidth = () => {
-    const d = row.querySelector('.ep-drawer');
+  const pin = row.querySelector('.ep-pin');
+  const readAll = row.querySelector('.ep-readall');
+  const widthOf = (sel) => {
+    const d = row.querySelector(sel);
     return (d && d.offsetWidth) || 0;
   };
   let pid = null;            // 正在跟踪的 pointerId（null = 没有进行中的手势）
   let startX = 0, startY = 0;
-  let baseX = 0, curX = 0, limit = 0;
+  let baseX = 0, curX = 0;
+  let limL = 0, limR = 0;
   let decided = false, dragging = false, swallowClick = false;
 
-  // 键盘 Tab 到「完播」按钮时把抽屉拉开，否则焦点落在看不见的按钮上
+  // 键盘 Tab 到抽屉里的按钮时把对应一侧拉开，否则焦点落在看不见的按钮上
   done.addEventListener('focus', () => {
-    if (!row.classList.contains('open')) setRowOpen(row, true);
+    if (!row.classList.contains('open-right')) setRowOpen(row, 'right');
   });
+  for (const btn of [pin, readAll]) {
+    if (!btn) continue;
+    btn.addEventListener('focus', () => {
+      if (!row.classList.contains('open-left')) setRowOpen(row, 'left');
+    });
+  }
 
   row.addEventListener('pointerdown', (ev) => {
     swallowClick = false;
     if (ev.pointerType === 'mouse' && ev.button !== 0) return;
-    if (ev.target.closest('.ep-done')) return;  // 按钮自己处理点击
+    if (ev.target.closest('.ep-drawer, .ep-left-drawer')) return;  // 按钮自己处理点击
     pid = ev.pointerId;
     startX = ev.clientX;
     startY = ev.clientY;
-    limit = drawerWidth();
-    baseX = row.classList.contains('open') ? -limit : 0;
+    limL = widthOf('.ep-left-drawer');
+    limR = widthOf('.ep-drawer');
+    baseX = row.classList.contains('open-left') ? limL
+      : row.classList.contains('open-right') ? -limR : 0;
     curX = baseX;
     decided = false;
     dragging = false;
@@ -664,10 +690,10 @@ function attachRowDrawer(row, it) {
       decided = true;
       dragging = true;
       track.style.transition = 'none';
-      if (openRow && openRow !== row) setRowOpen(openRow, false);
+      if (openRow && openRow !== row) setRowOpen(openRow, null);
       try { row.setPointerCapture(ev.pointerId); } catch (_) {}
     }
-    curX = Math.max(-limit, Math.min(0, baseX + dx));
+    curX = Math.max(-limR, Math.min(limL, baseX + dx));
     track.style.transform = curX ? 'translateX(' + curX + 'px)' : '';
   });
 
@@ -675,7 +701,10 @@ function attachRowDrawer(row, it) {
     if (pid === null || ev.pointerId !== pid) return;
     if (dragging) {
       track.style.transition = '';
-      setRowOpen(row, curX < -limit / 2);
+      let side = null;
+      if (limR > 0 && curX <= -limR / 2) side = 'right';
+      else if (limL > 0 && curX >= limL / 2) side = 'left';
+      setRowOpen(row, side);
       swallowClick = true;
       // 有些浏览器抬手后不再派发 click，留个兜底，别把下一次点击吃掉
       setTimeout(() => { swallowClick = false; }, 400);
@@ -697,21 +726,27 @@ function attachRowDrawer(row, it) {
   row.addEventListener('click', (ev) => {
     if (swallowClick) { swallowClick = false; return; }   // 拖动结束的抬手不算点击
     if (ev.target.closest('.ep-done')) { toggleDone(it); return; }
-    if (row.classList.contains('open')) { setRowOpen(row, false); return; }
+    if (ev.target.closest('.ep-pin')) { togglePin(it); return; }
+    if (ev.target.closest('.ep-readall')) { readAllFeed(it.f); return; }
+    if (row.classList.contains('open-left') || row.classList.contains('open-right')) {
+      setRowOpen(row, null);
+      return;
+    }
     play(it);
   });
 }
 
 // 点列表外面（工具栏、播放器）或者滚动列表时，把展开的抽屉收起来
 document.addEventListener('pointerdown', (ev) => {
-  if (openRow && !openRow.contains(ev.target)) setRowOpen(openRow, false);
+  if (openRow && !openRow.contains(ev.target)) setRowOpen(openRow, null);
 }, true);
 $('list').addEventListener('scroll', () => {
-  if (openRow) setRowOpen(openRow, false);
+  if (openRow) setRowOpen(openRow, null);
 }, { passive: true });
 
 function rowEl(it) {
   const playing = !!(current && current.id === it.id);
+  const pinned = settings.pinned.indexOf(it.id) >= 0;
   const row = document.createElement('article');
   row.className = 'ep' + (it.fin ? ' done' : '') + (playing ? ' playing' : '');
   row.dataset.id = it.id;
@@ -745,6 +780,12 @@ function rowEl(it) {
   meta.textContent = it.f.title + '  '
     + (settings.doneView ? '完播于 ' + fmtDate(it.c) : fmtDate(it.e.p))
     + (it.e.d ? '  ' + fmtDur(it.e.d) : '');
+  if (pinned) {
+    const mark = document.createElement('span');
+    mark.className = 'ico ico-pin ep-pin-mark';
+    mark.title = '已置顶';
+    meta.insertBefore(mark, meta.firstChild);
+  }
 
   const title = document.createElement('div');
   title.className = 'ep-title';
@@ -776,6 +817,31 @@ function rowEl(it) {
   drawer.className = 'ep-drawer';
   drawer.appendChild(done);
 
+  // 左侧抽屉：「全读」作用于整个节目，「置顶」只作用于这一集
+  const pin = document.createElement('button');
+  pin.className = 'ep-pin';
+  pin.type = 'button';
+  pin.setAttribute('aria-pressed', String(pinned));
+  pin.title = (pinned ? '取消置顶：' : '置顶：') + it.e.t;
+  pin.setAttribute('aria-label', pin.title);
+  const pinIco = document.createElement('span');
+  pinIco.className = 'ico ico-pin';
+  pin.appendChild(pinIco);
+
+  const readAll = document.createElement('button');
+  readAll.className = 'ep-readall';
+  readAll.type = 'button';
+  readAll.title = '把本节目全部标为已读';
+  readAll.setAttribute('aria-label', readAll.title + '：' + it.f.title);
+  const readAllIco = document.createElement('span');
+  readAllIco.className = 'ico ico-done-all';
+  readAll.appendChild(readAllIco);
+
+  const leftDrawer = document.createElement('div');
+  leftDrawer.className = 'ep-left-drawer';
+  leftDrawer.appendChild(pin);
+  leftDrawer.appendChild(readAll);
+
   const slide = document.createElement('div');
   slide.className = 'ep-slide';
   slide.appendChild(cover);
@@ -783,12 +849,34 @@ function rowEl(it) {
 
   const track = document.createElement('div');
   track.className = 'ep-track';
+  track.appendChild(leftDrawer);
   track.appendChild(slide);
   track.appendChild(drawer);
   row.appendChild(track);
 
   attachRowDrawer(row, it);
   return row;
+}
+
+// 「最近完播」顶部那条撤回提示。只反映最近一批，重新批量已读会覆盖它。
+function undoBannerEl() {
+  const batch = readAllUndo;
+  const box = document.createElement('div');
+  box.className = 'undo-banner';
+
+  const text = document.createElement('span');
+  text.className = 'undo-text';
+  text.textContent = '已把《' + batch.title + '》' + batch.count + ' 集标为已读';
+
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'undo-btn';
+  btn.textContent = '撤回';
+  btn.addEventListener('click', undoReadAll);
+
+  box.appendChild(text);
+  box.appendChild(btn);
+  return box;
 }
 
 function render() {
@@ -799,6 +887,7 @@ function render() {
   const list = $('list');
   list.innerHTML = '';
   list.appendChild(sentinel);   // 哨兵始终留在列表末尾
+  if (settings.doneView && readAllUndo) list.insertBefore(undoBannerEl(), sentinel);
   renderMore();
   fill();
 
@@ -860,6 +949,71 @@ function toggleDone(it) {
   touchProgress(it.id, null);        // 记一个新版本，撤回也会正确传播到其它设备
   saveProgress(true);
   setStatus(wasDone ? '已撤回完播：' + it.e.t : '已标记完播：' + it.e.t);
+  render();
+}
+
+// 置顶只作用于单集：被置顶的条目排到列表最前，取消后回到正常排序。
+// 属于各设备自己的浏览偏好，跟主题一样只存本地。
+function togglePin(it) {
+  const list = settings.pinned.slice();
+  const i = list.indexOf(it.id);
+  if (i >= 0) list.splice(i, 1); else list.push(it.id);
+  settings.pinned = list;
+  saveSettings();
+  setStatus((i >= 0 ? '已取消置顶：' : '已置顶：') + it.e.t);
+  render();
+}
+
+// 把某个节目的所有未读单集一次标为已读，并记住改之前的进度，供「最近完播」撤回。
+function readAllFeed(f) {
+  const items = [];
+  for (const e of f.episodes) {
+    const id = epId(f.id, e);
+    const pr = progress[id];
+    if (isFinished(pr)) continue;
+    // 快照必须是拷贝：setFinished 会原地改 progress[id]
+    const prev = pr
+      ? { f: pr.f || 0, c: pr.c || 0, p: pr.p || 0, d: pr.d || 0 }
+      : null;
+    const np = setFinished(id, true);
+    np.d = (prev && prev.d) || e.d || 0;
+    touchProgress(id, null);
+    items.push({ id: id, prev: prev });
+  }
+
+  if (!items.length) {
+    setStatus('《' + f.title + '》没有未读的单集');
+    render();
+    return;
+  }
+
+  readAllUndo = { feedId: f.id, title: f.title, count: items.length, items: items };
+  saveProgress(true);
+  setStatus('已读《' + f.title + '》' + items.length + ' 集，可在「最近完播」撤回');
+  render();
+}
+
+function undoReadAll() {
+  const batch = readAllUndo;
+  if (!batch) return;
+  for (const it of batch.items) {
+    // 和 toggleDone 一样写墓碑：删掉条目会被别的设备的旧记录同步回来
+    const pr = progress[it.id] || (progress[it.id] = { p: 0, d: 0 });
+    if (it.prev) {
+      pr.f = it.prev.f;
+      pr.c = it.prev.c;
+      pr.p = it.prev.p;
+      pr.d = it.prev.d || pr.d;
+    } else {
+      pr.f = 0;
+      pr.c = 0;
+      pr.p = 0;
+    }
+    touchProgress(it.id, null);
+  }
+  readAllUndo = null;
+  saveProgress(true);
+  setStatus('已撤回《' + batch.title + '》的批量已读');
   render();
 }
 
@@ -1620,22 +1774,33 @@ function onPlayError(err) {
   setStatus('播放失败：' + ((err && err.message) || err));
 }
 
-// 播完自动接当前列表里的下一条：全订阅视图按时间继续往下，筛了单个源就是同节目接续
+// 列表顺序的排序键：[置顶名次, 时间]。字典序越小越靠前，和 visibleEpisodes()
+// 的排序保持一致；置顶的条目按置顶先后排在前面。
+function listOrderKey(id, p) {
+  const pin = settings.pinned.indexOf(id);
+  return [pin < 0 ? Infinity : pin, settings.sortDesc ? -p : p];
+}
+function keyBefore(a, b) {
+  return a[0] !== b[0] ? a[0] < b[0] : a[1] < b[1];
+}
+
+// 播完自动接当前列表里的下一条：严格按照列表的显示顺序（置顶优先，其余按时间），
+// 这样播完置顶 1 会接着播置顶 2。筛了单个源就是同节目接续。
 function nextEpisode() {
   if (!current) return null;
-  const desc = settings.sortDesc;
-  const curP = current.e.p;
-  let best = null;
+  // 用排序键而不是数组下标定位：当前这条因为完播被隐藏了也照样能算出下一条
+  const curKey = listOrderKey(current.id, current.e.p);
+  let best = null, bestKey = null;
   for (const f of feeds) {
     if (settings.feed && settings.feed !== f.id) continue;
     for (const e of f.episodes) {
-      // “下一条”＝列表顺序上排在当前这条之后的（按 pubDate 判定，不依赖数组下标，
-      // 这样当前这条因为完播被隐藏了也照样能定位）
-      if (desc ? e.p >= curP : e.p <= curP) continue;
       const id = epId(f.id, e);
-      if (isFinished(progress[id])) continue;
-      if (!best || (desc ? e.p > best.e.p : e.p < best.e.p)) {
+      if (id === current.id || isFinished(progress[id])) continue;
+      const key = listOrderKey(id, e.p);
+      if (!keyBefore(curKey, key)) continue;   // 只看列表里排在当前这条之后的
+      if (!bestKey || keyBefore(key, bestKey)) {
         const pr = progress[id] || null;
+        bestKey = key;
         best = {
           id: id, e: e, f: f, pr: pr, fin: false,
           pct: pr && pr.d > 0 ? Math.min(100, (pr.p / pr.d) * 100) : 0,
