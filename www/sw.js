@@ -3,7 +3,7 @@
 
 // 图标被 SW 缓存优先接管了（见下面 cacheFirst），所以换图标必须提版本号，
 // 否则已经装过 PWA 的客户端会一直用缓存里那套旧图。
-const VERSION = 'podcast-v7';
+const VERSION = 'podcast-v8';
 const SYNC_PATH = new URL('sync/', self.registration.scope).pathname;
 const ICONS_PATH = new URL('icons/', self.registration.scope).pathname;
 const FONTS_PATH = new URL('fonts/', self.registration.scope).pathname;
@@ -29,6 +29,7 @@ const SHELL = [
   './icons/arrow_drop_down.svg',
   './icons/filter_list.svg',
   './icons/push_pin.svg',
+  './icons/push_pin_outline.svg',
   './icons/done_all.svg',
   './icons/brightness_auto.svg',
   './icons/light_mode.svg',

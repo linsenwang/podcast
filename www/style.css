@@ -217,6 +217,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .icon-btn:active { background: var(--pressed); }
 .icon-btn[disabled] { opacity: .45; cursor: default; }
+/* [hidden] 要显式处理，否则会被上面的 display:inline-flex 盖掉 */
+.icon-btn[hidden] { display: none; }
 /* 图标按钮也能表达"当前有非默认设置"（筛选按钮用） */
 .icon-btn.on { border-color: var(--accent); background: var(--sel); }
 
@@ -240,6 +242,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .ico-filter { --ico: url(icons/filter_list.svg); }
 .ico-expand { --ico: url(icons/arrow_drop_down.svg); }
 .ico-pin { --ico: url(icons/push_pin.svg); }
+.ico-pin-outline { --ico: url(icons/push_pin_outline.svg); }
 .ico-done-all { --ico: url(icons/done_all.svg); }
 /* 主题按钮按当前模式换图标：auto=自动、light=太阳、dark=月亮 */
 .ico-auto { --ico: url(icons/brightness_auto.svg); }

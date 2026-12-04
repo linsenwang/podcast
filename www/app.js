@@ -27,6 +27,7 @@ const PULL_EVERY = 60 * 1000;       // 回到前台时，距上次拉取超过�
 const LS_INDEX = 'podcast.index';
 const LS_SETTINGS = 'podcast.settings';
 const LS_PROGRESS = 'podcast.progress';
+const LS_PINS = 'podcast.pins';     // 置顶状态（按单集记版本），和进度一起跨设备合并
 const LS_CURRENT = 'podcast.current'; // 上次播放的单集（iOS 后台被回收后用来把播放器摆回来）
 const LS_DEVICE = 'podcast.device';
 const LS_SETTINGS_AT = 'podcast.settingsAt';
@@ -50,7 +51,7 @@ function writeLS(key, val) {
 }
 
 let settings = Object.assign(
-  { hideFinished: true, sortDesc: true, feed: '', speed: DEFAULT_SPEED, speeds: null, speedsRev: 1, theme: 'auto', doneView: false, pinned: [] },
+  { hideFinished: true, sortDesc: true, feed: '', speed: DEFAULT_SPEED, speeds: null, speedsRev: 1, theme: 'auto', doneView: false, pinned: [], pinnedCollapsed: false },
   readLS(LS_SETTINGS, {})
 );
 // 兜住历史数据 / 手改坏的值
@@ -61,6 +62,7 @@ if (!(settings.speed > 0)) settings.speed = DEFAULT_SPEED;
 settings.pinned = Array.isArray(settings.pinned)
   ? settings.pinned.filter((id) => typeof id === 'string' && id.indexOf('/') > 0)
   : [];
+settings.pinnedCollapsed = !!settings.pinnedCollapsed;   // 置顶栏是否收起，只存本机
 
 let progress = readLS(LS_PROGRESS, {}) || {};
 // 倍速预设的版本/时间：优先用逻辑版本（和进度用同一个时钟），时间只作老数据的兜底
@@ -104,6 +106,36 @@ const DEV_TAG = deviceId.slice(-3);          // 版本相同时的确定性裁�
 let lamport = Number(readLS(LS_LAMPORT, 0)) || 0;
 
 function nextVersion() { return ++lamport; }
+
+// 置顶状态：按单集记 { on, v, dv }，和进度一样按逻辑版本合并。
+// 老版本只把 id 数组存在 settings.pinned 里，第一次启动时迁移成带版本的记录；
+// 迁移出来的 v 按原数组顺序递增，所以先置顶的仍然排在前面。
+let pins = readLS(LS_PINS, null);
+if (!pins || typeof pins !== 'object' || Array.isArray(pins)) pins = {};
+if (!Object.keys(pins).length
+    && Array.isArray(settings.pinned) && settings.pinned.length) {
+  for (const id of settings.pinned) {
+    if (typeof id === 'string' && id.indexOf('/') > 0) {
+      pins[id] = { on: 1, v: nextVersion(), dv: DEV_TAG };
+    }
+  }
+  writeLS(LS_PINS, pins);
+  writeLS(LS_LAMPORT, lamport);
+}
+
+// UI / 排序用的有序数组：先置顶的在前（版本小的在前），版本相同按设备标签定序
+function rebuildPinned() {
+  settings.pinned = Object.keys(pins)
+    .filter((id) => pins[id] && pins[id].on === 1)
+    .sort((a, b) => {
+      const va = Number(pins[a].v) || 0, vb = Number(pins[b].v) || 0;
+      if (va !== vb) return va - vb;
+      const da = String(pins[a].dv || ''), db = String(pins[b].dv || '');
+      if (da !== db) return da < db ? -1 : 1;
+      return a < b ? -1 : a > b ? 1 : 0;
+    });
+}
+rebuildPinned();
 
 // 合并时调用：把本地时钟推到所有见过的版本之后
 function bumpLamport(v) {
@@ -163,6 +195,7 @@ function syncPayload() {
     settingsV: settingsV,
     settings: { speed: settings.speed, speeds: settings.speeds, speedsRev: settings.speedsRev },
     progress: progress,
+    pins: pins,
   };
 }
 
@@ -287,6 +320,27 @@ function mergeDocs(docs) {
     }
   }
 
+  // 置顶按单集合并：on/off 用逻辑版本比，取消置顶留墓碑，
+  // 避免别的设备上的旧记录把刚取消的置顶又推回来。
+  let pinMerged = 0;
+  for (const d of docs) {
+    if (!d || !d.pins || typeof d.pins !== 'object') continue;
+    for (const id in d.pins) {
+      const remote = d.pins[id];
+      if (!remote || typeof remote !== 'object') continue;
+      if (remote.on !== 0 && remote.on !== 1) continue;
+      bumpLamport(remote.v);
+      const local = pins[id];
+      if (!local || versionWins(remote, local)) { pins[id] = remote; pinMerged++; }
+    }
+  }
+  if (pinMerged) {
+    writeLS(LS_PINS, pins);
+    rebuildPinned();
+    saveSettings();
+    merged++;
+  }
+
   // 设置块也按"动作"比：先比逻辑版本，两边都没有（老数据）才退回比时间
   const rankOf = (v, at) => [Number(v) || 0, Number(at) || 0];
   const rankGt = (a, b) => (a[0] !== b[0] ? a[0] > b[0] : a[1] > b[1]);
@@ -383,7 +437,8 @@ async function dbPutAll(recs) {
 
 /* ================= 状态 ================= */
 let feeds = [];          // [{id,title,fetchedAt,episodes,err}]
-let view = [];           // 当前可见条目（已排序）
+let view = [];           // 当前可见条目（已排序，含被折叠的置顶）
+let renderItems = [];    // 实际铺到列表里的条目（置顶收起时不含置顶部分）
 let rendered = 0;
 let current = null;      // 正在播放的条目
 let refreshing = false;
@@ -879,8 +934,30 @@ function undoBannerEl() {
   return box;
 }
 
+// 顶栏的置顶折叠按钮：有可见置顶时显示。
+// 展开 / 收起只改 title 和 aria-expanded，按钮底色始终和刷新按钮一致，
+// 不随状态变白或加高亮。收起只影响列表怎么铺（renderItems），不影响连播顺序。
+function syncPinToggle(count) {
+  const btn = $('pinToggle');
+  if (!btn) return;
+  btn.hidden = !count;
+  const open = !settings.pinnedCollapsed;
+  const label = (open ? '收起置顶' : '展开置顶') + (count ? '（' + count + '）' : '');
+  btn.setAttribute('aria-expanded', String(open));
+  btn.title = label;
+  btn.setAttribute('aria-label', label);
+}
+
 function render() {
   view = visibleEpisodes();
+  // 置顶项按排序一定在列表最前；收起时只把它们从 DOM 里拿掉，
+  // view 仍保留完整列表（连播、查找当前集还要用）。
+  let pinnedCount = 0;
+  if (!settings.doneView) {
+    while (pinnedCount < view.length
+        && settings.pinned.indexOf(view[pinnedCount].id) >= 0) pinnedCount++;
+  }
+  renderItems = pinnedCount && settings.pinnedCollapsed ? view.slice(pinnedCount) : view;
   rendered = 0;
   bars.clear();
   openRow = null;   // 整列重建，旧的行引用作废
@@ -888,6 +965,7 @@ function render() {
   list.innerHTML = '';
   list.appendChild(sentinel);   // 哨兵始终留在列表末尾
   if (settings.doneView && readAllUndo) list.insertBefore(undoBannerEl(), sentinel);
+  syncPinToggle(pinnedCount);
   renderMore();
   fill();
 
@@ -906,10 +984,10 @@ function render() {
 }
 
 function renderMore() {
-  if (rendered >= view.length) return;
-  const end = Math.min(rendered + PAGE_SIZE, view.length);
+  if (rendered >= renderItems.length) return;
+  const end = Math.min(rendered + PAGE_SIZE, renderItems.length);
   const frag = document.createDocumentFragment();
-  for (let i = rendered; i < end; i++) frag.appendChild(rowEl(view[i]));
+  for (let i = rendered; i < end; i++) frag.appendChild(rowEl(renderItems[i]));
   $('list').insertBefore(frag, sentinel);
   rendered = end;
 }
@@ -918,7 +996,7 @@ function renderMore() {
 function fill() {
   const list = $('list');
   let guard = 0;
-  while (rendered < view.length && guard++ < 100) {
+  while (rendered < renderItems.length && guard++ < 100) {
     if (sentinel.getBoundingClientRect().top > list.getBoundingClientRect().bottom + 600) break;
     renderMore();
   }
@@ -928,12 +1006,21 @@ function fill() {
 // 继续往下铺到它出现，再把它滚到屏幕中间。
 function jumpToPlaying() {
   if (!current) return;
-  const idx = view.findIndex((it) => it.id === current.id);
+  let idx = renderItems.findIndex((it) => it.id === current.id);
+  // 当前集被收起的置顶栏挡住了：先展开再跳，别只提示"不在列表里"
+  if (idx < 0 && !settings.doneView && settings.pinnedCollapsed
+      && settings.pinned.indexOf(current.id) >= 0
+      && view.some((it) => it.id === current.id)) {
+    settings.pinnedCollapsed = false;
+    saveSettings();
+    render();
+    idx = renderItems.findIndex((it) => it.id === current.id);
+  }
   if (idx < 0) {
     setStatus('正在播放的单集不在当前列表里');
     return;
   }
-  while (rendered <= idx && rendered < view.length) renderMore();
+  while (rendered <= idx && rendered < renderItems.length) renderMore();
   const row = $('list').querySelector('.ep.playing');
   if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
 }
@@ -953,15 +1040,19 @@ function toggleDone(it) {
 }
 
 // 置顶只作用于单集：被置顶的条目排到列表最前，取消后回到正常排序。
-// 属于各设备自己的浏览偏好，跟主题一样只存本地。
+// 置顶状态按单集记版本，跟进度一样跨设备同步；取消置顶写一个 on=0 的墓碑，
+// 避免别的设备上的旧记录把刚取消的置顶又推回来。
 function togglePin(it) {
-  const list = settings.pinned.slice();
-  const i = list.indexOf(it.id);
-  if (i >= 0) list.splice(i, 1); else list.push(it.id);
-  settings.pinned = list;
+  const on = !(pins[it.id] && pins[it.id].on === 1);
+  pins[it.id] = { on: on ? 1 : 0, v: nextVersion(), dv: DEV_TAG };
+  writeLS(LS_PINS, pins);
+  writeLS(LS_LAMPORT, lamport);
+  rebuildPinned();
+  if (on) settings.pinnedCollapsed = false;   // 刚置顶的条目要能看见
   saveSettings();
-  setStatus((i >= 0 ? '已取消置顶：' : '已置顶：') + it.e.t);
+  setStatus((on ? '已置顶：' : '已取消置顶：') + it.e.t);
   render();
+  schedulePush(1200);
 }
 
 // 把某个节目的所有未读单集一次标为已读，并记住改之前的进度，供「最近完播」撤回。
@@ -1062,6 +1153,7 @@ let hiddenAt = 0;           // 切到后台的时间，回来时判断离开了�
 let preloadAudio = null;    // 预加载下一集用的第二个元素（只 load，不 play）
 let preloadForId = '';      // 已经为哪一集预加载过下一集
 let lastPosStateAt = 0;     // setPositionState 的节流时间
+let lastRearmAt = 0;        // audio session 类别最近一次“拨动”的时间
 
 const STALL_RETRY_MAX = 3;
 const STALL_WAIT_MS = 5000;          // 第 n 次重试等 n*5 秒
@@ -1107,6 +1199,34 @@ function armAudioSession() {
   try {
     if (navigator.audioSession) navigator.audioSession.type = 'playback';
   } catch (_) {}
+}
+
+// iOS 18.7 的 WebKit bug 323104：GPU 进程重启后，Web 进程里缓存的 audio
+// session 类别不会失效。页面之前把类型钉在 'playback'，再设一次会被去重，
+// 系统侧却已经退回 ambient（被静音键硬静音）—— 表现就是"显示在播但没声音"。
+// 先切到 ambient，再在下个任务切回 playback，强制把 SetCategory 重新发一遍。
+// 回前台时用；切换落地后再执行 after（续播）。
+function rearmAudioSession(after) {
+  if (!navigator.audioSession || document.hidden) {
+    if (after) after();
+    return;
+  }
+  // 回前台时 visibilitychange / pageshow / focus 会连发，别反复拨
+  if (Date.now() - lastRearmAt < 500) {
+    if (after) after();
+    return;
+  }
+  lastRearmAt = Date.now();
+  try {
+    navigator.audioSession.type = 'ambient';
+    setTimeout(() => {
+      try { navigator.audioSession.type = 'playback'; } catch (_) {}
+      if (after) after();
+    }, 0);
+  } catch (_) {
+    armAudioSession();
+    if (after) after();
+  }
 }
 
 // play() 在旧 WebKit 上可能不返回 Promise，统一走这里，别让同步异常
@@ -1224,7 +1344,10 @@ function reloadAt(pos, hard) {
 // 想继续播（锁屏播放键、回来点播放、从后台恢复）都走这里
 function requestPlay() {
   if (!current) return;
-  armAudioSession();                   // 必须在手势里、play() 之前
+  // 必须在手势里、play() 之前。GPU 进程重启后 WebKit 的类别缓存可能停在
+  // 旧值（WebKit bug 323104），这里只保证是 playback；回前台时会做一次
+  // ambient -> playback 的完整拨动来把缓存和系统侧对齐（见 onForeground）。
+  armAudioSession();
   cancelResume();                      // 用户/系统主动操作了，撤掉待执行的自动重试
   wantPlay = true;
   holdFeedsForPlayback();              // 音频要起播，正在下载的条目包先让路
@@ -1236,10 +1359,15 @@ function requestPlay() {
   // 重新走一遍加载（WebKit bug 295518）。
   const coldStart = !playedThisPage && !sourceFresh;
   const broken = !audio.getAttribute('src') || !!audio.error || needReload;
+  // 浏览器在后台回收过媒体元素（例如 GPU 进程重启后自己 load()）时，
+  // src 还在、也没报错，但 currentTime 已经回到 0。直接 play() 会从头开始，
+  // 甚至停在 0 不动；有保存进度就重新走一遍加载，loadedmetadata 会定位回去。
+  const reset = !sourceFresh && at > 5
+    && audio.readyState < 1 && audio.networkState !== 2;
   // 例外：后台按锁屏播放键时，只要元素还有完好的源，就原地 play()。
   // 在后台重建音源开不出新的 audio session，iOS 会直接拒绝，反而更接不回来。
   const canPlayInPlace = !!audio.getAttribute('src') && !audio.error && !needReload;
-  const needReset = broken || (coldStart && (!canPlayInPlace || !document.hidden));
+  const needReset = broken || reset || (coldStart && (!canPlayInPlace || !document.hidden));
   sourceFresh = false;
   if (needReset) {
     reloadAt(at, coldStart && !document.hidden);
@@ -1262,7 +1390,7 @@ function userPause() {
 // 系统在后台把 WebContent 挂起时，定时器也会一起冻住，自动重试用不上，
 // 只能等回到前台补这一下。
 function resumeIfNeeded(awayMs) {
-  if (!current || !wantPlay) return;
+  if (!current || !wantPlay || document.hidden) return;
   // 后台排下的重试定时器会被冻住。离开很久回来时直接接手续播，
   // 不再干等那个已经过期的定时器；短时间离开还是让它自己跑完。
   if (stallTimer) {
@@ -1277,11 +1405,15 @@ function resumeIfNeeded(awayMs) {
     armPlayWatchdog(audio.currentTime, false);
     return;
   }
-  const at = currentPosition() || savedPosition(current);
-  // 只有元素真的坏了（没源 / 报错 / 断流）才重建音源。离开多久都不作为
-  // 重建的理由：iOS 只是把元素暂停时，原地 play() 就能接回来，而重设 src
-  // 会丢掉 audio session 和缓冲，反而可能把后台播放彻底弄断。
-  if (!audio.getAttribute('src') || audio.error || needReload) {
+  const saved = savedPosition(current);
+  const at = currentPosition() || saved;
+  // 浏览器自己 load() 过（GPU 进程重启 / 媒体会话被拆）时 currentTime 会回到 0，
+  // 但 src 还在、也不报错；不补这一下就会从头开始或者卡在 0 不动。
+  const wasReset = saved > 5 && audio.readyState < 1 && audio.networkState !== 2;
+  // 只有元素真的坏了（没源 / 报错 / 断流 / 被浏览器重置）才重建音源。
+  // 离开多久都不作为重建的理由：iOS 只是把元素暂停时，原地 play() 就能接回来，
+  // 而重设 src 会丢掉 audio session 和缓冲，反而可能把后台播放彻底弄断。
+  if (!audio.getAttribute('src') || audio.error || needReload || wasReset) {
     reloadAt(at, false);
     return;
   }
@@ -1996,6 +2128,12 @@ function applyTheme() {
 
 /* ================= 交互绑定 ================= */
 $('refresh').addEventListener('click', () => refresh(true));
+const pinToggle = $('pinToggle');
+if (pinToggle) pinToggle.addEventListener('click', () => {
+  settings.pinnedCollapsed = !settings.pinnedCollapsed;
+  saveSettings();
+  render();
+});
 
 $('plPlay').addEventListener('click', () => {
   // 用"是否真的在响"而不是 wantPlay：iOS 上元素可能 play() 过却静音停住，
@@ -2109,11 +2247,16 @@ document.addEventListener('visibilitychange', () => {
 // iOS 的 PWA 从后台回来不一定触发 visibilitychange（页面可能整个被还原/进 bfcache），
 // 这两条一起兜住。系统也可能在后台丢掉 MediaSession 的 handler，一并补注册。
 function onForeground(awayMs) {
-  if (wantPlay) armAudioSession();
   if (current) updateMediaSession(current);  // 后台可能把锁屏信息也丢了
   syncPlaybackState();
   setupMediaSession();
-  resumeIfNeeded(awayMs);
+  // 回前台先做一次 ambient -> playback 的类别切换（WebKit bug 323104）。
+  // GPU 进程在后台重启时，Web 进程会缓存旧的类别：只重设 playback 会被去重，
+  // 元素看起来还在播、进度也在走，实际已经静音。切换是异步的，等它落地再续播。
+  // 即使当前是暂停状态也要拨（用户可能回来后才点播放），有播放器时才做，
+  // 避免一次启动就抢走别的 App 的播放类别。
+  if (current) rearmAudioSession(() => resumeIfNeeded(awayMs));
+  else resumeIfNeeded(awayMs);
   // 从后台回来时状态栏安全区可能变过（通话、热点），顺手重量一下
   syncBarsInset();
 }
@@ -2206,6 +2349,9 @@ function restorePlayer() {
   playedThisPage = false;
   sourceFresh = false;
   showPlayer(hit);
+  // 页面重载或进程重建后，系统侧的类别可能还停在旧的 ambient；先拨一次，
+  // 用户点播放时就不会静音（WebKit bug 323104）。
+  rearmAudioSession();
 }
 
 /* ================= 启动 ================= */
@@ -2245,6 +2391,10 @@ async function boot() {
   new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) renderMore();
   }, { root: $('list'), rootMargin: '600px' }).observe(sentinel);
+
+  // 本机已有置顶（包括刚迁移出来的旧数据）就回写一次设备文件，
+  // 别的设备下次同步才能拿到；置顶记录不多，一次 PUT 很便宜。
+  if (Object.keys(pins).length) schedulePush(2500);
 
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
