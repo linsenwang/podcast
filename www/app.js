@@ -24,6 +24,9 @@ const BACK_SEC = 10;                // 后退秒数，与 icons/replay_10.svg �
 const FWD_SEC = 30;                 // 前进秒数，与 icons/forward_30.svg 上的数字一致
 const PUSH_EVERY = 20 * 1000;       // 播放中最多这么久推进一次云端
 const PULL_EVERY = 60 * 1000;       // 回到前台时，距上次拉取超过这么久才再拉
+// 真机诊断用：每次改播放逻辑都改一下这个标记，才能从同步文件里确认手机上
+// 跑的到底是哪一版（iOS 的 PWA 可能几天都不重新加载页面）。
+const BUILD = '2026-12-07.5';
 const LS_INDEX = 'podcast.index';
 const LS_SETTINGS = 'podcast.settings';
 const LS_PROGRESS = 'podcast.progress';
@@ -34,6 +37,7 @@ const LS_SETTINGS_AT = 'podcast.settingsAt';
 const LS_SETTINGS_V = 'podcast.settingsV';
 const LS_LAMPORT = 'podcast.lamport';
 const LS_SYNC_SEEN = 'podcast.syncSeen'; // 已同步到的设备文件 mtime，下次只拉更新的
+const LS_DIAG = 'podcast.diag';     // 最近一段播放事件，跟同步一起上传，供真机排查
 
 const $ = (id) => document.getElementById(id);
 const sentinel = $('sentinel');
@@ -196,6 +200,7 @@ function syncPayload() {
     settings: { speed: settings.speed, speeds: settings.speeds, speedsRev: settings.speedsRev },
     progress: progress,
     pins: pins,
+    diag: diag.slice(-60),
   };
 }
 
@@ -387,8 +392,8 @@ function mergeDocs(docs) {
 function syncRestoredPosition() {
   if (!current || wantPlay || audio.getAttribute('src') || audio.readyState >= 1) return;
   const pr = progress[current.id];
-  const p = pr && !isFinished(pr) && pr.p > 0 ? pr.p : 0;
-  if (!(p > 0) || (pendingSeek != null && pendingSeek >= p)) return;
+  const p = pr && !isFinished(pr) && pr.p > 0 ? pr.p : null;
+  if (pendingSeek === p) return;
   pendingSeek = p;
   updateTimes();
   updateSeekBar();
@@ -1124,6 +1129,7 @@ if ('mozPreservesPitch' in audio) audio.mozPreservesPitch = true;
 if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
 
 let pendingSeek = null;
+let issuedSeek = null;     // 当前进行中的定位目标
 let seeking = false;
 let seekRaf = 0;           // 播放中推进进度条的 rAF 句柄（见 startSeekTicker）
 let stallTimer = 0;
@@ -1140,6 +1146,7 @@ let wantPlay = false;
 // session 就不会被关掉（WebKit bug 261858 / 243258）。
 audio.loop = true;
 let lastTime = 0;          // 上一次 timeupdate 的位置，用来识别"回卷"
+let lastTimeAt = 0;        // lastTime 更新时的时间戳，用于判断跨后台后是否真能到达结尾
 let manualSeekAt = 0;      // 本页主动定位的时间，别把拖动误判成自然播完
 let seekNearEnd = false;   // 用户主动拖到了结尾附近，这次的"回卷"算播完
 let wrapping = false;      // 正在切下一集，防止 seeking/timeupdate 重复触发
@@ -1147,19 +1154,92 @@ let needReload = false;    // 断流后元素停在截断的结尾，下次播�
 let playedThisPage = false; // 本页是否真的出过声（见 requestPlay 里的 iOS 26 兜底）
 let sourceFresh = false;    // src 是不是刚在同一个手势里设过，别再重设一次
 let lastAudioMoveAt = 0;    // currentTime 最近一次推进的时间
+let lastPlayStartAt = 0;    // 最近一次发起 play() 的时间
+let lastForegroundAt = 0;   // 最近一次回前台的时间，用于防抖与判断前台存活
 let playWatchdog = 0;       // play() resolve 了却一直没声音时的兜底定时器
 let playAttempt = 0;        // 每次播放尝试的编号，防止旧定时器误伤新尝试
+let playRetried = false;    // 当前尝试是否已经走过换源重试
+let playDeniedHidden = false; // 后台 play() 已收到 NotAllowedError，避免 canplay 重复撞墙
+let backgroundResumeAt = null; // 锁屏续播前的位置，实际时间推进后才清除
+let playCall = 0;          // 忽略之前的播放请求异步返回的失败
 let hiddenAt = 0;           // 切到后台的时间，回来时判断离开了多久
+let wasHidden = false;      // 页面是否进过后台，区分冷启动 pageshow 与真实回前台
 let preloadAudio = null;    // 预加载下一集用的第二个元素（只 load，不 play）
 let preloadForId = '';      // 已经为哪一集预加载过下一集
 let lastPosStateAt = 0;     // setPositionState 的节流时间
-let lastRearmAt = 0;        // audio session 类别最近一次“拨动”的时间
+let rearmPending = false;   // ambient -> playback 切换正在异步进行中
+let lastAsState = '';       // 上一次观测到的 audioSession.state（iOS 26+）
 
 const STALL_RETRY_MAX = 3;
 const STALL_WAIT_MS = 5000;          // 第 n 次重试等 n*5 秒
 const PLAY_ALIVE_MS = 5000;          // 前台超过这么久没推进就当作没在响
+const BACKGROUND_RESUME_MS = 1800;  // 锁屏恢复时尽快识别虚假的 playing
 const PLAY_WATCHDOG_MS = 4000;       // play() 之后多久还没声音就强制换源重试
+const PLAY_WATCHDOG_MAX = 15000;     // 一直在“加载中”时最多等这么久，之后按卡死处理
 const NEXT_PRELOAD_LEAD = 180;       // 剩这么多秒时预载下一集，后台切集不用现等网络
+
+/* ================= 真机播放诊断 =================
+ * iOS 的后台播放失败没法在本地复现，也没有任何页面能观测的“是否真的出声”信号。
+ * 这里记一个很小的环形事件表（最后 80 条），随同步请求一起写到 /sync/dev-*.json。
+ * 出问题后从服务器上读那台设备的 diag 就能知道：是 currentTime 停了、还是
+ * 一直在推进但静音、audioSession 停在哪一类、页面有没有收到回前台事件。
+ * 字段：ts 秒级时间戳；e 事件名；ct 播放位置；p 是否 paused；rs/ns readyState/
+ * networkState；h 是否 document.hidden；wp 播放意图；as audioSession 类别；
+ * ms mediaSession.playbackState。
+ */
+const DIAG_MAX = 80;
+let diag = readLS(LS_DIAG, []);
+if (!Array.isArray(diag)) diag = [];
+let diagSampleAt = 0;
+
+function diagSnap() {
+  const as = navigator.audioSession;
+  return {
+    ct: Math.round((audio.currentTime || 0) * 10) / 10,
+    rate: audio.playbackRate,
+    dur: Math.round((audio.duration || 0) * 10) / 10,
+    p: audio.paused ? 1 : 0,
+    rs: audio.readyState,
+    ns: audio.networkState,
+    err: audio.error ? audio.error.code : 0,
+    h: document.hidden ? 1 : 0,
+    wp: wantPlay ? 1 : 0,
+    as: as ? (as.type || '?') : '-',
+    ast: as ? (as.state || '-') : '-',
+    ms: navigator.mediaSession ? (navigator.mediaSession.playbackState || '-') : '-',
+  };
+}
+function diagEvent(e, extra) {
+  diag.push(Object.assign({ ts: Math.round(Date.now() / 1000), e: e }, diagSnap(), extra || {}));
+  if (diag.length > DIAG_MAX) diag.splice(0, diag.length - DIAG_MAX);
+  writeLS(LS_DIAG, diag);
+}
+diagEvent('boot', {
+  build: BUILD,
+  sa: navigator.standalone ? 1 : 0,
+  secure: window.isSecureContext ? 1 : 0,
+  hasAS: navigator.audioSession ? 1 : 0,
+  hasMS: navigator.mediaSession ? 1 : 0,
+});
+window.__podcastDiag = () => diag;
+// iOS 26 才暴露 state；18.7 上这个属性不存在，加了也只是为了记录。
+// 如果中断结束（interrupted -> inactive/active）且用户意图仍在播放，试着接回来。
+try {
+  if (navigator.audioSession && navigator.audioSession.addEventListener) {
+    lastAsState = navigator.audioSession.state || '';
+    navigator.audioSession.addEventListener('statechange', () => {
+      const cur = navigator.audioSession.state || '';
+      const prev = lastAsState;
+      lastAsState = cur;
+      diagEvent('as-state', { prev: prev || '-' });
+      if (prev === 'interrupted' && cur && cur !== 'interrupted'
+          && current && wantPlay && audio.paused) {
+        if (document.hidden) requestPlay();
+        else resumeIfNeeded(0);
+      }
+    });
+  }
+} catch (_) {}
 
 // 网络断流时浏览器会把"已经缓冲到哪"当成整个音频资源的结尾：duration 会变成一个
 // 明显偏小的值（也可能直接是 NaN / Infinity），播到那儿就触发 ended。
@@ -1205,36 +1285,41 @@ function armAudioSession() {
 // session 类别不会失效。页面之前把类型钉在 'playback'，再设一次会被去重，
 // 系统侧却已经退回 ambient（被静音键硬静音）—— 表现就是"显示在播但没声音"。
 // 先切到 ambient，再在下个任务切回 playback，强制把 SetCategory 重新发一遍。
-// 回前台时用；切换落地后再执行 after（续播）。
+// 仅在 watchdog 确认卡住后使用；切换落地后才重载音源。
 function rearmAudioSession(after) {
-  if (!navigator.audioSession || document.hidden) {
-    if (after) after();
+  if (!navigator.audioSession || document.hidden || rearmPending) {
+    after();
     return;
   }
-  // 回前台时 visibilitychange / pageshow / focus 会连发，别反复拨
-  if (Date.now() - lastRearmAt < 500) {
-    if (after) after();
-    return;
-  }
-  lastRearmAt = Date.now();
+  diagEvent('rearm');
   try {
     navigator.audioSession.type = 'ambient';
-    setTimeout(() => {
-      try { navigator.audioSession.type = 'playback'; } catch (_) {}
-      if (after) after();
-    }, 0);
   } catch (_) {
     armAudioSession();
-    if (after) after();
+    after();
+    return;
   }
+  rearmPending = true;
+  setTimeout(() => {
+    rearmPending = false;
+    armAudioSession();
+    diagEvent('rearm-done');
+    after();
+  }, 0);
 }
 
 // play() 在旧 WebKit 上可能不返回 Promise，统一走这里，别让同步异常
 // 把后面的逻辑打断。
 function callPlay() {
+  const call = ++playCall;
+  const startedHidden = document.hidden;
+  const reject = (err) => {
+    if (call === playCall && wantPlay) onPlayError(err, startedHidden);
+  };
+  lastPlayStartAt = Date.now();
   let p;
-  try { p = audio.play(); } catch (err) { onPlayError(err); return; }
-  if (p && typeof p.catch === 'function') p.catch(onPlayError);
+  try { p = audio.play(); } catch (err) { reject(err); return; }
+  if (p && typeof p.catch === 'function') p.catch(reject);
 }
 
 function clearPlayWatchdog() {
@@ -1245,8 +1330,8 @@ function clearPlayWatchdog() {
 // 播放位置：源还没加载时（比如 PWA 被回收后重开、播放器只是摆回来）
 // 用 pendingSeek / 已保存的进度，别让界面显示成 0:00。
 function currentPosition() {
-  if (pendingSeek != null && audio.readyState < 2) return pendingSeek;
-  return isFinite(audio.currentTime) ? Math.max(audio.currentTime || 0, 0) : 0;
+  if (pendingSeek != null) return pendingSeek;
+  return isFinite(audio.currentTime) ? Math.max(audio.currentTime, 0) : 0;
 }
 
 function savedPosition(it) {
@@ -1254,58 +1339,123 @@ function savedPosition(it) {
   return pr && !isFinished(pr) && pr.p > 0 ? pr.p : 0;
 }
 
-// 元素此刻是不是真的在响。三件事都要成立：
-//  1. 用户意图是播放；2. 元素没被暂停、没播完、没报错；
-//  3. 前台时 currentTime 最近还在推进。
-// 不能只看 wantPlay（iOS 26 的 PWA 里 play() 可能 resolve 却完全没声音），
-// 也不能只看 audio.paused（切后台/中断后可能停了却仍报 paused=false）。
-function isActuallyPlaying() {
-  if (!wantPlay || audio.ended || audio.error || audio.paused) return false;
-  if (audio.readyState < 2) return false;
-  // 后台拿不到 timeupdate，不能拿"多久没动"判死，否则回前台会把还在
-  // 正常播放的音频当成停了、重新拉流，反而把后台播放掐断。
-  if (document.hidden) return true;
-  return !lastAudioMoveAt || Date.now() - lastAudioMoveAt < PLAY_ALIVE_MS;
+function safeResumePos(fallback) {
+  if (pendingSeek != null) return pendingSeek;
+  if (audio.readyState >= 1 && !audio.error) return currentPosition();
+  return lastTime || savedPosition(current) || fallback || 0;
 }
 
-// play() 之后如果 4 秒还没有任何声音（currentTime 不动、也没进过 playing），
-// 就强制换一次源再试。iOS 26 的 PWA 在重开后会让 <audio> 卡住：
-// play() 正常 resolve、没有 error，但完全不出声（WebKit bug 295518）。
-// 这个兜底只在看得见页面时跑 —— 后台的定时器本来就会被冻住。
+function confirmPendingSeek() {
+  if (pendingSeek == null || audio.readyState < 1 || audio.seeking) return;
+  if (Math.abs(audio.currentTime - pendingSeek) <= 0.25) pendingSeek = null;
+}
+
+// 保留目标直到 seeked 或媒体位置确认，切源期间仍用这个位置显示。
+function applyPendingSeek() {
+  if (pendingSeek == null || audio.readyState < 1 || audio.seeking) return;
+  if (mediaDurationOk()) {
+    pendingSeek = Math.min(pendingSeek, Math.max(0, audio.duration - 0.5));
+  }
+  confirmPendingSeek();
+  if (pendingSeek == null || (isFinite(audio.duration) && pendingSeek >= audio.duration)) return;
+  manualSeekAt = Date.now();
+  issuedSeek = pendingSeek;
+  try { audio.currentTime = pendingSeek; } catch (_) {}
+}
+
+// 元素此刻是不是真的在响（或刚发起起播/刚回前台还在缓冲窗口内）。
+// 不能只看 wantPlay（iOS 上 play() 可能 resolve 却卡住），也不能只看 readyState
+// 或过期太久的 lastAudioMoveAt（刚点播放缓冲中、刚从锁屏回到前台时按钮显示着
+// 暂停图标，用户再点应该执行暂停，而不是又撞一次 requestPlay）。
+function isActuallyPlaying() {
+  if (!wantPlay || audio.ended || audio.error || audio.paused) return false;
+  if (document.hidden) return true;
+  const ref = Math.max(lastAudioMoveAt, lastPlayStartAt, lastForegroundAt);
+  if (!ref) return isMediaAlive();
+  return Date.now() - ref < PLAY_ALIVE_MS;
+}
+
+// WebKit 可能发出 playing，但媒体时间卡在暂停点。锁屏续播也检查实际位置；
+// 若 iOS 冻结了 JS 计时器，回前台时计时器可以接着检查。
 function armPlayWatchdog(at, retried) {
   clearPlayWatchdog();
+  playRetried = !!retried;
   const token = playAttempt;
   const armedAt = Date.now();
-  playWatchdog = setTimeout(() => {
+  const check = () => {
     playWatchdog = 0;
     if (token !== playAttempt || !wantPlay || !current) return;
-    if (document.hidden) return;                 // 回前台由 onForeground 再补
-    // 还没拿到可用数据、网络仍在加载：这多半是慢，不是卡死。别在这里
-    // 重置，否则慢网下刚拉起的请求会被一遍遍掐掉。真正的网络问题由
-    // stalled / error 事件管。
-    if (audio.readyState < 2 && audio.networkState === 2) return;
+    const backgroundResume = backgroundResumeAt != null;
+    if (document.hidden && !backgroundResume) return;
+    const waited = Date.now() - armedAt;
+    // 还没拿到可用数据、网络仍在加载：慢网先继续等。但这里不能像以前一样
+    // 直接 return —— 那样这个 watchdog 就永久作废了，元素真卡死在加载态时
+    // 没人再兜底。最多等到 PLAY_WATCHDOG_MAX，之后按卡死处理。
+    if (audio.readyState < 2 && audio.networkState === 2) {
+      if (waited < PLAY_WATCHDOG_MAX) {
+        playWatchdog = setTimeout(check, 2000);
+        return;
+      }
+      diagEvent('watch-stuck', { waited: Math.round(waited / 1000) });
+    }
+    if (backgroundResume && confirmBackgroundResume()) return;
+    if (backgroundResume && document.hidden) {
+      if (!retried && !audio.error && audio.readyState >= 1 && !audio.seeking && pendingSeek == null) {
+        // 同值不会更新底层播放器。重新下发非零速率，保留已缓冲的源和锁屏会话。
+        refreshBackgroundRate();
+        armPlayWatchdog(backgroundResumeAt, true);
+      } else {
+        audio.playbackRate = settings.speed;
+        diagEvent('ms-wait-foreground');
+      }
+      return;
+    }
     const moved = isFinite(at) && audio.currentTime > at + 0.2;
-    // 已经真的放过（playing 过）又被暂停，是被系统/用户停的，不是"没起来"
-    if (audio.paused && lastAudioMoveAt >= armedAt) return;
-    if (!audio.paused && isMediaAlive()
+    if (!backgroundResume && audio.paused && lastAudioMoveAt >= armedAt) return;
+    if (!backgroundResume && !audio.paused && isMediaAlive() && pendingSeek == null
         && (moved || lastAudioMoveAt >= armedAt)) return;
-    if (retried) {
+    if (playRetried && !backgroundResume) {
+      diagEvent('watch-giveup');
+      backgroundResumeAt = null;
       wantPlay = false;
+      audio.pause();
+      setPlayIcon(false);
+      syncPlaybackState();
       setStatus('播放没起来，点播放继续');
       return;
     }
-    const pos = audio.currentTime > 0 ? audio.currentTime : at;
-    reloadAt(pos, true);
-  }, PLAY_WATCHDOG_MS);
+    const pos = backgroundResume ? (pendingSeek ?? backgroundResumeAt) : safeResumePos(at);
+    diagEvent('watch-reload', { pos: Math.round(pos) });
+    // 先做一次 ambient -> playback 的类别切换（WebKit bug 323104），
+    // 再换源。有些"play() resolve 了但没起来"其实是 GPU 进程重启后
+    // 类别缓存失效，只重载音源救不回来。
+    rearmAudioSession(() => {
+      if (token !== playAttempt || !wantPlay || !current || document.hidden) return;
+      if (backgroundResume && confirmBackgroundResume()) return;
+      backgroundResumeAt = null;
+      reloadAt(backgroundResume ? pos : safeResumePos(pos), true);
+    });
+  };
+  playWatchdog = setTimeout(check, backgroundResumeAt == null ? PLAY_WATCHDOG_MS : BACKGROUND_RESUME_MS);
 }
 
-// 当前位置是不是"从结尾回卷到了开头"。用户自己拖进度条不算：
-// seekTo() 会先记 manualSeekAt，由 seeking/seeked 两个事件兜住。
+// 当前位置是不是"从结尾回卷到了开头"。用户自己拖进度条不算；
+// GPU 重启 / 内部 load() 把 2000s 突然清回 0 也不算，必须检查元素还在正常播放态
+// 且从上次记录位置起确实来得及播到结尾。
 function maybeWrapped(from, to) {
-  if (wrapping || !current) return false;
+  if (wrapping || !current || pendingSeek != null) return false;
   if (Date.now() - manualSeekAt < 1500 && !seekNearEnd) return false;
-  return isFinite(from) && isFinite(to)
-    && from > 3 && to < 1.5 && from - to > 2;
+  if (!isFinite(from) || !isFinite(to) || from <= 3 || to >= 1.5 || from - to <= 2) return false;
+  if (seekNearEnd) return true;
+  if (audio.paused || audio.readyState < 2) return false;
+  const dur = audio.duration;
+  if (isFinite(dur) && dur > 0) {
+    // 锁屏后 timeupdate 可能被系统节流几十秒，按经过时间 * 倍速 + 15s 容差判断是否可能到达结尾
+    const elapsed = lastTimeAt ? (Date.now() - lastTimeAt) / 1000 : 10;
+    const maxPos = from + Math.max(0, elapsed) * (audio.playbackRate || 2) + 15;
+    if (from < dur - 10 && maxPos < dur) return false;
+  }
+  return true;
 }
 
 // 重新走一遍资源选择，再定位回断点播放。
@@ -1317,20 +1467,23 @@ function maybeWrapped(from, to) {
 // audio session 和缓冲，在 iOS 后台反而更容易把播放掐断。
 function reloadAt(pos, hard) {
   if (!current) return;
+  diagEvent('reload', { pos: Math.round(pos), hard: hard ? 1 : 0, hidden: document.hidden ? 1 : 0 });
   wantPlay = true;                 // 音频优先，刷新包别再来抢连接
+  playDeniedHidden = false;
   holdFeedsForPlayback();          // 正在下载的条目包当场撤掉
   clearPlayWatchdog();
   cancelResume();
-  pendingSeek = pos > 0 ? pos : null;
+  pendingSeek = pos;
   audio.loop = true;
   needReload = false;
   lastTime = 0;
+  lastTimeAt = Date.now();
   seekNearEnd = false;
   sourceFresh = false;
   armAudioSession();
-  try { audio.pause(); } catch (_) {}
-  if (hard) {
-    try { audio.removeAttribute('src'); audio.load(); } catch (_) {}
+  if (hard && !document.hidden && audio.getAttribute('src')) {
+    audio.removeAttribute('src');
+    audio.load();
   }
   audio.src = toLocal(current.e.u);
   audio.load();
@@ -1344,45 +1497,58 @@ function reloadAt(pos, hard) {
 // 想继续播（锁屏播放键、回来点播放、从后台恢复）都走这里
 function requestPlay() {
   if (!current) return;
-  // 必须在手势里、play() 之前。GPU 进程重启后 WebKit 的类别缓存可能停在
-  // 旧值（WebKit bug 323104），这里只保证是 playback；回前台时会做一次
-  // ambient -> playback 的完整拨动来把缓存和系统侧对齐（见 onForeground）。
   armAudioSession();
   cancelResume();                      // 用户/系统主动操作了，撤掉待执行的自动重试
   wantPlay = true;
+  playDeniedHidden = false;
   holdFeedsForPlayback();              // 音频要起播，正在下载的条目包先让路
   audio.loop = true;                   // 任何路径都不要让元素自然 ended
   audio.playbackRate = settings.speed;
-  const at = currentPosition() || savedPosition(current);
+  const at = safeResumePos(0);
   // 上次加载失败、系统把 src 清掉了、断流停在截断的结尾，或这是本页第一次播放：
   // 直接 play() 救不回来。iOS 26 的 PWA 重开后尤其明显，必须在 play() 前
   // 重新走一遍加载（WebKit bug 295518）。
   const coldStart = !playedThisPage && !sourceFresh;
   const broken = !audio.getAttribute('src') || !!audio.error || needReload;
   // 浏览器在后台回收过媒体元素（例如 GPU 进程重启后自己 load()）时，
-  // src 还在、也没报错，但 currentTime 已经回到 0。直接 play() 会从头开始，
-  // 甚至停在 0 不动；有保存进度就重新走一遍加载，loadedmetadata 会定位回去。
+  // src 还在、也没报错，但 currentTime 已经回到 0。
+  // 前台直接重载定位；后台则保留现有音源不调用 load()，靠 pendingSeek 在 loadedmetadata 定位回去，
+  // 避免在后台重建音源被 iOS 拒绝或丢掉 Now Playing。
   const reset = !sourceFresh && at > 5
     && audio.readyState < 1 && audio.networkState !== 2;
-  // 例外：后台按锁屏播放键时，只要元素还有完好的源，就原地 play()。
-  // 在后台重建音源开不出新的 audio session，iOS 会直接拒绝，反而更接不回来。
-  const canPlayInPlace = !!audio.getAttribute('src') && !audio.error && !needReload;
-  const needReset = broken || reset || (coldStart && (!canPlayInPlace || !document.hidden));
+  const needReset = broken || (!document.hidden && (reset || coldStart));
+  diagEvent('request', {
+    cold: coldStart ? 1 : 0, broken: broken ? 1 : 0, reset: reset ? 1 : 0,
+    resetting: needReset ? 1 : 0, hidden: document.hidden ? 1 : 0,
+  });
   sourceFresh = false;
   if (needReset) {
+    if (document.hidden && backgroundResumeAt != null) {
+      diagEvent('ms-wait-foreground');
+      return;
+    }
     reloadAt(at, coldStart && !document.hidden);
     return;
   }
+  if (at > 0 && audio.readyState < 1) pendingSeek = at;
+  applyPendingSeek();
   armPlayWatchdog(at, false);
   callPlay();
 }
 
 // 用户主动暂停：清掉播放意图，回到前台时不会被自动恢复
 function userPause() {
+  diagEvent('user-pause');
+  if (backgroundResumeAt != null) audio.playbackRate = settings.speed;
+  backgroundResumeAt = null;
   wantPlay = false;
+  playCall++;
+  playDeniedHidden = false;
   clearPlayWatchdog();
   cancelResume();
   audio.pause();
+  syncPlaybackState();
+  setupMediaSession();
   saveProgress(true);
 }
 
@@ -1390,34 +1556,49 @@ function userPause() {
 // 系统在后台把 WebContent 挂起时，定时器也会一起冻住，自动重试用不上，
 // 只能等回到前台补这一下。
 function resumeIfNeeded(awayMs) {
-  if (!current || !wantPlay || document.hidden) return;
+  if (!current || !wantPlay || document.hidden) {
+    diagEvent('resume-skip', {
+      why: !current ? 'noc' : !wantPlay ? 'nowant' : 'hidden',
+      away: Math.round((awayMs || 0) / 1000),
+    });
+    return;
+  }
+  if (backgroundResumeAt != null && !confirmBackgroundResume() && !playWatchdog) {
+    const pos = pendingSeek ?? backgroundResumeAt;
+    backgroundResumeAt = null;
+    reloadAt(pos, false);
+    return;
+  }
   // 后台排下的重试定时器会被冻住。离开很久回来时直接接手续播，
   // 不再干等那个已经过期的定时器；短时间离开还是让它自己跑完。
   if (stallTimer) {
     if (awayMs > 60000) cancelResume();
-    else return;
+    else { diagEvent('resume-wait', { away: Math.round((awayMs || 0) / 1000) }); return; }
   }
+  const at = safeResumePos(0);
+  // 浏览器自己 load() 过（GPU 进程重启 / 媒体会话被拆）时 currentTime 会回到 0，
+  // 但 src 还在、也不报错；不补这一下就会从头开始或者卡在 0 不动。
+  const wasReset = audio.readyState < 1 && audio.networkState !== 2;
   // 正在正常播放，别打扰。后台可能没有 timeupdate，所以这里不更新
   // lastAudioMoveAt：回到前台后由真实的 timeupdate 证明它还在响。
   // 但也挂一个 watchdog：如果元素只是"报 paused=false"却没声音，
-  // 4 秒后会自动换源；真在播的话 timeupdate 会把它清掉。
-  if (!audio.paused && isMediaAlive()) {
-    armPlayWatchdog(audio.currentTime, false);
+  // 4 秒后检查时间轴是否推进。
+  if (playedThisPage && !needReload && !audio.paused && isMediaAlive()) {
+    diagEvent('resume-alive', { away: Math.round((awayMs || 0) / 1000) });
+    if (!playWatchdog) armPlayWatchdog(audio.currentTime, playRetried);
     return;
   }
-  const saved = savedPosition(current);
-  const at = currentPosition() || saved;
-  // 浏览器自己 load() 过（GPU 进程重启 / 媒体会话被拆）时 currentTime 会回到 0，
-  // 但 src 还在、也不报错；不补这一下就会从头开始或者卡在 0 不动。
-  const wasReset = saved > 5 && audio.readyState < 1 && audio.networkState !== 2;
-  // 只有元素真的坏了（没源 / 报错 / 断流 / 被浏览器重置）才重建音源。
+  // 只有元素真的坏了（没源 / 报错 / 断流 / 被浏览器重置 / bfcache 恢复）才重建音源。
   // 离开多久都不作为重建的理由：iOS 只是把元素暂停时，原地 play() 就能接回来，
   // 而重设 src 会丢掉 audio session 和缓冲，反而可能把后台播放彻底弄断。
-  if (!audio.getAttribute('src') || audio.error || needReload || wasReset) {
-    reloadAt(at, false);
+  if (!audio.getAttribute('src') || audio.error || needReload || wasReset || !playedThisPage) {
+    diagEvent('resume-reload', { reset: wasReset ? 1 : 0, err: audio.error ? audio.error.code : 0, cold: playedThisPage ? 0 : 1 });
+    reloadAt(at, !playedThisPage);
     return;
   }
   armAudioSession();
+  applyPendingSeek();
+  diagEvent('resume-play', { away: Math.round((awayMs || 0) / 1000) });
   armPlayWatchdog(at, false);
   callPlay();
 }
@@ -1457,22 +1638,48 @@ function resetPreload() {
   } catch (_) {}
 }
 
+// 断流不跳集，改成从断点重试拉流（退避重试，最多 3 次）
+let stallAt = 0;
+
+function resetStallState() {
+  stallRetry = 0;
+  stallFrom = 0;
+  stallAt = 0;
+}
+
+function stopPlaybackOnGiveUp(msg) {
+  backgroundResumeAt = null;
+  wantPlay = false;
+  clearPlayWatchdog();
+  try { audio.pause(); } catch (_) {}
+  setPlayIcon(false);
+  syncPlaybackState();
+  setStatus(msg);
+}
+
 // loop 回卷到 0：这不是用户拖动，可能是真的播完了，也可能是网络断流时
 // 浏览器把"已缓冲的末尾"当成整个音频的结尾。必须在这个事件里同步处理，
 // 不能丢给 setTimeout —— 后台的定时器会被冻住。
 function onTrackWrapped() {
   if (!current || wrapping) return;
+  diagEvent('wrap', { ok: mediaDurationOk() ? 1 : 0, hidden: document.hidden ? 1 : 0 });
   wrapping = true;
   try {
     const id = current.id;
     // 时长明显短于 feed 声明 → 断流，不是完播：停下来等网络恢复后从断点重试。
     if (!mediaDurationOk()) {
-      try { audio.pause(); } catch (_) {}
       // 不要关掉 loop：一旦 loop 被关，元素下次就可能在后台自然 ended，
       // WebKit 会顺手关掉本页的 audio session，锁屏控制和续播全都回不来。
-      // 这里靠 manualSeekAt 标记这次回卷是"自己定位"，不会再次触发切集。
+      const at = Math.max(savedPosition(current), lastTime || 0);
+      if (document.hidden && stallRetry < STALL_RETRY_MAX) {
+        stallRetry++;
+        stallAt = Date.now();
+        stallFrom = at;
+        reloadAt(at, false);
+        return;
+      }
+      try { audio.pause(); } catch (_) {}
       needReload = true;             // 下次 play() 必须重新 load，回到断点
-      const at = Math.max((progress[id] && progress[id].p) || 0, lastTime || 0);
       manualSeekAt = Date.now();
       try { audio.currentTime = at; } catch (_) {}
       scheduleResume('音频被网络中断');
@@ -1484,7 +1691,7 @@ function onTrackWrapped() {
     saveProgress(true);
     const next = nextEpisode();
     if (next) {
-      play(next);                   // play() 里先 pause 再换源，session 不会被关
+      play(next);
       return;
     }
     wantPlay = false;
@@ -1501,37 +1708,33 @@ function onTrackWrapped() {
   }
 }
 
-// 断流不跳集，改成从断点重试拉流（退避重试，最多 3 次）
 function scheduleResume(reason) {
   if (!current || stallTimer) return;
   const id = current.id;
   if (stallRetry >= STALL_RETRY_MAX) {
-    setStatus(reason + '，重试 ' + STALL_RETRY_MAX + ' 次仍未恢复，点播放可继续');
-    wantPlay = false;                // 别让按钮卡在"播放中"，等用户明确点一次
-    clearPlayWatchdog();
+    stopPlaybackOnGiveUp(reason + '，重试 ' + STALL_RETRY_MAX + ' 次仍未恢复，点播放可继续');
     return;
   }
   stallRetry++;
+  stallAt = Date.now();
   const wait = STALL_WAIT_MS * stallRetry;
   setStatus(reason + '，' + Math.round(wait / 1000) + ' 秒后从断点重试（'
             + stallRetry + '/' + STALL_RETRY_MAX + '）');
   stallTimer = setTimeout(() => {
     stallTimer = 0;
-    if (!current || current.id !== id) return;   // 已经换集或关掉了
+    if (!current || current.id !== id || !wantPlay) return; // 已经换集、关掉或暂停了
     if (!audio.paused && isMediaAlive()) return; // 已经自己在放了
-    stallFrom = (progress[id] && progress[id].p) || 0;
+    stallFrom = safeResumePos(0);
     reloadAt(stallFrom);
   }, wait);
 }
 
 audio.addEventListener('loadedmetadata', () => {
   audio.playbackRate = settings.speed;
-  if (pendingSeek != null) {
-    manualSeekAt = Date.now();       // 这是本页恢复断点，不是自然播完
-    try { audio.currentTime = pendingSeek; } catch (_) {}
-    pendingSeek = null;
-  }
+  diagEvent('meta', { seek: pendingSeek == null ? -1 : Math.round(pendingSeek), dur: Math.round((audio.duration || 0) * 10) / 10 });
+  applyPendingSeek();
   lastTime = audio.currentTime;
+  lastTimeAt = Date.now();
   if (current) {
     const d = displayDuration();
     if (d > 0) {
@@ -1545,21 +1748,63 @@ audio.addEventListener('loadedmetadata', () => {
   preloadNextEpisode();
 });
 
+// 某些 iOS WebKit 版本在 loadedmetadata 阶段 seekable 尚未就绪，会忽略 currentTime 赋值；
+// 在 loadeddata / canplay 时补一次，确保断点一定落地。
+audio.addEventListener('loadeddata', () => {
+  if (pendingSeek != null) applyPendingSeek();
+});
+
+// 数据已经能播了，但元素还停在 paused（play() 在元数据到之前被丢掉，
+// 或者后台切集 / 重载后等数据就绪再起播）。用户意图仍是播放时补一次。
+audio.addEventListener('canplay', () => {
+  if (pendingSeek != null) applyPendingSeek();
+  if (!wantPlay || !audio.paused || playDeniedHidden) return;
+  diagEvent('canplay-play', { hidden: document.hidden ? 1 : 0 });
+  armAudioSession();
+  if (!playWatchdog && !document.hidden) {
+    armPlayWatchdog(safeResumePos(0), playRetried);
+  }
+  callPlay();
+});
+
+audio.addEventListener('emptied', () => {
+  diagEvent('emptied');
+  // 自己换源会先清 lastTime；WebKit 自行卸载时保留最后确认的位置。
+  if (current && pendingSeek == null && lastTime > 0) {
+    pendingSeek = lastTime;
+    lastTime = 0;
+  }
+  setupMediaSession();
+});
+
 // loop 回卷时先改 currentTime 再发事件，seeking / timeupdate 哪个先到都接住。
 // 两处都只认 maybeWrapped()，用户拖动由 manualSeekAt 排除。
 audio.addEventListener('seeking', () => {
   if (maybeWrapped(lastTime, audio.currentTime)) onTrackWrapped();
 });
 audio.addEventListener('seeked', () => {
+  confirmPendingSeek();
+  // 上一次拖动尚未结束时，锁屏或页面可能已提交新的目标。
+  if (pendingSeek != null && pendingSeek !== issuedSeek) applyPendingSeek();
+  setupMediaSession();
   lastTime = audio.currentTime;      // 手动定位后同步基准，避免下次误判
+  lastTimeAt = Date.now();
+  updateTimes();
+  updateSeekBar();
+  updatePositionState(true);
 });
 
 audio.addEventListener('timeupdate', () => {
-  // currentTime 在推进 = 元素真的在出声。放在最前面，别被后面的早退挡掉。
-  if (!audio.paused) lastAudioMoveAt = Date.now();
-  if (!current || !audio.duration) return;
+  // 20 秒留一个采样点，区分后台时间仍在推进和媒体元素卡住。
+  if (Date.now() - diagSampleAt > 20000) { diagSampleAt = Date.now(); diagEvent('tick'); }
+  if (!current || !audio.duration || audio.seeking) return;
+  confirmPendingSeek();
+  if (pendingSeek != null) return;
   if (maybeWrapped(lastTime, audio.currentTime)) { onTrackWrapped(); return; }
+  if (!audio.paused && audio.currentTime > lastTime) lastAudioMoveAt = Date.now();
+  confirmBackgroundResume();
   lastTime = audio.currentTime;
+  lastTimeAt = Date.now();
   const d = displayDuration();
   if (!d) return;
   if (!seeking) updateSeekBar();
@@ -1571,10 +1816,9 @@ audio.addEventListener('timeupdate', () => {
   if (mediaDurationOk() && audio.currentTime / audio.duration >= DONE_RATIO) setFinished(current.id, true);
   saveProgress(false);
 
-  // 断流重试后又真播了一分钟才算恢复，把重试计数清零
-  if (stallRetry && stallFrom && audio.currentTime - stallFrom > 60) {
-    stallRetry = 0;
-    stallFrom = 0;
+  // 重试后稳定播放 30 秒才算恢复，把重试计数清零
+  if (stallRetry && stallAt && Date.now() - stallAt > 30000 && audio.readyState >= 3) {
+    resetStallState();
   }
 
   const fillEl = bars.get(current.id);
@@ -1584,15 +1828,19 @@ audio.addEventListener('timeupdate', () => {
   preloadNextEpisode();
 });
 
-// 浏览器自己认定"拿不到数据"了。先别急着重载，走原来的退避重试：
-// 5 秒后如果还没恢复，才从断点重新拉流。正常缓冲不会触发 stalled。
+// 浏览器自己认定"拿不到数据"了。注意：缓冲已满（readyState >= 3）且正在播时，
+// 浏览器停下 Range 下载也会派发 stalled，不能当成断流计次，否则 3 次后就会误杀 wantPlay。
 audio.addEventListener('stalled', () => {
-  if (current && wantPlay && !document.hidden) scheduleResume('音频缓冲中断');
+  diagEvent('stalled');
+  if (!current || !wantPlay || document.hidden) return;
+  if (!audio.paused && audio.readyState >= 3) return;
+  scheduleResume('音频缓冲中断');
 });
+audio.addEventListener('waiting', () => diagEvent('waiting'));
 
 // force=false 时最多一秒上报一次：锁屏面板会自己按上次的位置外推，
 // 不需要跟着 timeupdate 每 250ms 喂一次，高频 IPC 反而更容易被系统挂起。
-function updatePositionState(force) {
+function updatePositionState(force, posOverride) {
   if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
   if (!current) return;
   const now = Date.now();
@@ -1600,11 +1848,12 @@ function updatePositionState(force) {
   const d = displayDuration();
   if (!(d > 0)) return;
   lastPosStateAt = now;
+  const pos = posOverride != null ? Math.max(0, posOverride) : currentPosition();
   try {
     navigator.mediaSession.setPositionState({
       duration: d,
-      position: Math.min(currentPosition(), d),
-      playbackRate: audio.playbackRate,
+      position: Math.min(pos, d),
+      playbackRate: audio.playbackRate || settings.speed,
     });
   } catch (_) {}
 }
@@ -1620,16 +1869,17 @@ function seekTo(t) {
   if (d > 0) t = Math.min(t, Math.max(0, d - 0.5));
   seekNearEnd = d > 0 && t >= d - 1;  // 拖到结尾附近：这次的"回卷"按播完处理
   manualSeekAt = Date.now();          // 标记成本页主动定位，别被识别成自然播完
-  if (audio.readyState >= 1) {
-    try { audio.currentTime = t; } catch (_) {}
-  } else {
-    pendingSeek = t;
-  }
+  pendingSeek = t;
+  if (backgroundResumeAt != null) backgroundResumeAt = t;
+  lastTime = t;
+  lastTimeAt = manualSeekAt;
+  applyPendingSeek();
   cancelResume();                 // 用户自己定位了，撤掉待执行的自动重试
   touchProgress(current.id, { p: t });
   saveProgress(true);
-  updateTimes();
-  updatePositionState(true);
+  updateTimes(t);
+  paintSeek(t, d);
+  updatePositionState(true, t);
 }
 
 function seekBy(delta) {
@@ -1638,29 +1888,63 @@ function seekBy(delta) {
 }
 
 function syncPlaybackState() {
-  if ('mediaSession' in navigator) navigator.mediaSession.playbackState = audio.paused ? 'paused' : 'playing';
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.playbackState = !current ? 'none' : (audio.paused ? 'paused' : 'playing');
+  }
+}
+
+function refreshBackgroundRate() {
+  const rate = audio.playbackRate === 1 ? 1.01 : 1;
+  try {
+    audio.playbackRate = rate;
+  } catch (_) {}
+  diagEvent('ms-rate-refresh');
+}
+
+function confirmBackgroundResume() {
+  if (backgroundResumeAt == null || audio.paused || audio.seeking || pendingSeek != null
+      || audio.currentTime <= backgroundResumeAt + 0.25) return false;
+  backgroundResumeAt = null;
+  audio.playbackRate = settings.speed;
+  clearPlayWatchdog();
+  diagEvent('ms-resumed');
+  syncPlaybackState();
+  updatePositionState(true);
+  return true;
 }
 function setPlayIcon(playing) {
   $('plIcon').className = 'ico ' + (playing ? 'ico-pause' : 'ico-play');
   $('plPlay').setAttribute('aria-label', playing ? '暂停' : '播放');
 }
 audio.addEventListener('play', () => {
-  if (current) wantPlay = true;    // 系统默认控件直接 play() 时也把意图接回来
+  if (!current || audio.paused) return;
+  wantPlay = true;    // 系统默认控件直接 play() 时也把意图接回来
+  playDeniedHidden = false;
+  lastPlayStartAt = Date.now();
+  if (audio.playbackRate !== settings.speed) audio.playbackRate = settings.speed;
+  diagEvent('play');
   holdFeedsForPlayback();          // 不管是哪条路径触发，音频都优先拿连接
   setPlayIcon(true);
   syncPlaybackState();
+  updatePositionState(true);
   startSeekTicker();
 });
 audio.addEventListener('playing', () => {
+  if (!current || audio.paused) return;
+  diagEvent('playing');
+  if (backgroundResumeAt != null && document.hidden && !playRetried && audio.playbackRate === settings.speed) {
+    refreshBackgroundRate();
+  } else if (backgroundResumeAt == null && audio.playbackRate !== settings.speed) {
+    audio.playbackRate = settings.speed;
+  }
   playedThisPage = true;           // iOS 26 的"重开后静默失败"兜底可以收工了
-  lastAudioMoveAt = Date.now();
+  playDeniedHidden = false;
   audio.loop = true;               // 任何路径都不要让元素自然 ended
-  clearPlayWatchdog();
   cancelResume();                  // 自己缓冲好了，不用再重试
   armAudioSession();
   // iOS 会忽略"媒体真正开始播放之前"注册的 MediaSession handler。
   // 先把 metadata / playbackState 摆好，再注册 handler，顺序稳一点。
-  if (current) updateMediaSession(current);
+  if (current) updateMediaSession(current, true);
   syncPlaybackState();
   updatePositionState(true);
   setupMediaSession();
@@ -1669,6 +1953,8 @@ audio.addEventListener('playing', () => {
   if (st.slice(0, 4) === '播放失败' || st.indexOf('重试') >= 0) setStatus('');
 });
 audio.addEventListener('pause', () => {
+  if (!current || !audio.paused) return;
+  diagEvent('pause');
   stopSeekTicker();
   updateSeekBar();           // 停在准确位置，别留最后一帧
   setPlayIcon(false);
@@ -1680,16 +1966,23 @@ audio.addEventListener('pause', () => {
   setupMediaSession();
 });
 audio.addEventListener('ended', () => {
+  diagEvent('ended');
   stopSeekTicker();
   // ended 一旦放出去，WebKit 就会关掉 audio session（后台无法再打开）。
   // 正常路径有 loop 兜着不会走到这里；这里只是最后的保险。
   audio.loop = true;
   if (current && !playbackCompleted()) {
     // 网络断流被当成"播完"了：记下位置，不标完播、不跳集，改成等网络恢复续播
-    touchProgress(current.id, {
-      p: Math.max((progress[current.id] && progress[current.id].p) || 0, audio.currentTime || 0),
-    });
+    const at = Math.max(savedPosition(current), audio.currentTime || 0);
+    touchProgress(current.id, { p: at });
     saveProgress(true);
+    if (document.hidden && stallRetry < STALL_RETRY_MAX) {
+      stallRetry++;
+      stallAt = Date.now();
+      stallFrom = at;
+      reloadAt(at, false);
+      return;
+    }
     scheduleResume('音频被网络中断');
     return;
   }
@@ -1707,16 +2000,22 @@ audio.addEventListener('ended', () => {
   else setStatus('列表里没有可接着播的单集了');
 });
 audio.addEventListener('error', () => {
-  if (!current || !audio.getAttribute('src')) return;
+  if (!current || !audio.getAttribute('src') || !audio.error) return;
+  diagEvent('error', { code: audio.error ? audio.error.code : -1, hidden: document.hidden ? 1 : 0 });
   // 只是启动时摆回来的播放器、用户还没点播放：不重试，也别弹错误
   if (!wantPlay) return;
   const why = '音频加载失败（code ' + (audio.error ? audio.error.code : '?') + '）';
+  if (document.hidden && backgroundResumeAt != null) {
+    clearPlayWatchdog();
+    return;
+  }
   // 后台的 setTimeout 会被冻住，等退避重试等于永远不会重试。
   // 在 error 事件里当场重建一次音源，还有机会接住网络抖动；重试次数照常受限。
   if (document.hidden && stallRetry < STALL_RETRY_MAX) {
     stallRetry++;
-    const at = currentPosition() || savedPosition(current)
-      || (progress[current.id] && progress[current.id].p) || 0;
+    stallAt = Date.now();
+    const at = safeResumePos(0);
+    stallFrom = at;
     reloadAt(at, false);
     return;
   }
@@ -1724,12 +2023,13 @@ audio.addEventListener('error', () => {
   scheduleResume(why);
 });
 
-function updateTimes() {
+function updateTimes(posOverride) {
   // 用 displayDuration()：媒体时长被截断/读不出来时退回 feed 声明的时长，
   // 免得时间轴显示成 "0:12 / 0:12" 这种假的总长。
   // 位置用 currentPosition()：PWA 被回收后重开、播放器只是摆回来时，
   // 元素还没有 src，不能显示成 0:00。
-  $('plTime').textContent = fmtDur(currentPosition()) + ' / ' + fmtDur(displayDuration());
+  const pos = posOverride != null ? posOverride : currentPosition();
+  $('plTime').textContent = fmtDur(pos) + ' / ' + fmtDur(displayDuration());
 }
 
 function updateSeekBar() {
@@ -1768,8 +2068,10 @@ function stopSeekTicker() {
   seekRaf = 0;
 }
 
-function updateMediaSession(it) {
+function updateMediaSession(it, force) {
   if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
+  const curMeta = navigator.mediaSession.metadata;
+  if (!force && curMeta && curMeta.title === it.e.t && curMeta.artist === it.f.title) return;
   const art = [];
   // 用缩略图：MediaMetadata 的图走 CORS 拉取，同源的缩略图一定能过，
   // 而且不用为了锁屏去拉一张上百 KB 的原图
@@ -1789,13 +2091,20 @@ function setupMediaSession() {
     // 不支持的 action 会抛 NotSupportedError，别让一个失败拖垮后面的注册
     try { navigator.mediaSession.setActionHandler(action, fn); } catch (_) {}
   };
-  on('play', () => requestPlay());
-  on('pause', () => userPause());
-  on('seekbackward', (d) => seekBy(-((d && d.seekOffset) || BACK_SEC)));
-  on('seekforward', (d) => seekBy((d && d.seekOffset) || FWD_SEC));
+  on('play', () => {
+    diagEvent('ms-play');
+    if (!current || (backgroundResumeAt != null && playWatchdog)) return;
+    if (document.hidden) {
+      backgroundResumeAt = safeResumePos(0);
+    }
+    requestPlay();
+  });
+  on('pause', () => { diagEvent('ms-pause'); userPause(); });
+  on('seekbackward', (d) => { diagEvent('ms-back'); seekBy(-((d && d.seekOffset) || BACK_SEC)); });
+  on('seekforward', (d) => { diagEvent('ms-fwd'); seekBy((d && d.seekOffset) || FWD_SEC); });
   // iOS 的锁屏进度条只认 seekto；没有它，拖动进度条完全没反应
   on('seekto', (d) => {
-    if (d && isFinite(d.seekTime)) seekTo(d.seekTime);
+    if (d && isFinite(d.seekTime)) { diagEvent('ms-seek'); seekTo(d.seekTime); }
   });
 }
 
@@ -1836,49 +2145,42 @@ function showPlayer(it) {
   plImg.src = thumbUrl(it.e.i) || COVER_FALLBACK;
   updateTimes();
   updateSeekBar();
-  updateMediaSession(it);
+  updateMediaSession(it, true);
   render();
 }
 
 function play(it) {
   const same = !!(current && current.id === it.id);
   // 点当前正在播的这一条不当作暂停：列表点两下很容易误触，
-  // 暂停请用播放器上的按钮。
-  if (same && wantPlay) { requestPlay(); return; }
+  // 暂停请用播放器上的按钮。已经在正常出声就别重复折腾元素。
+  if (same) {
+    if (isActuallyPlaying()) return;
+    requestPlay();
+    return;
+  }
 
   wantPlay = true;                         // 音频优先，刷新包别再来抢连接
+  playDeniedHidden = false;
   holdFeedsForPlayback();                  // 正在下载的条目包当场撤掉
   armAudioSession();                       // 必须在用户手势里、动音源之前
   cancelResume();                          // 用户自己操作了，撤掉待执行的自动重试
   clearPlayWatchdog();                     // 上一次尝试的兜底定时器作废
-  audio.pause();                           // 换源前先 pause：iOS 只有自然 ended 才关 session
   audio.loop = true;
   needReload = false;
   lastTime = 0;
+  lastTimeAt = Date.now();
   manualSeekAt = 0;
   seekNearEnd = false;
   wrapping = false;
   // 这里设了 src 就标记一下：requestPlay() 在同一个手势里会直接 play()，
   // 不再重复走一遍"清空 src 再重设"的冷启动兜底。
-  sourceFresh = false;
-  if (same) {
-    // 同一个单集接着播，不重载、不跳位置（恢复出来的断点还在 pendingSeek 里）。
-    // 元素被系统清过 src / 停在错误状态时，先把源接回去。
-    if (!audio.getAttribute('src') || audio.error) {
-      audio.src = toLocal(it.e.u);
-      audio.load();
-      sourceFresh = true;
-    }
-  } else {
-    stallRetry = 0;                        // 换集：重试计数从头算
-    stallFrom = 0;
-    resetPreload();                        // 新的一集，停掉旧预载、重新安排
-    const pr = progress[it.id];
-    pendingSeek = pr && !isFinished(pr) && pr.p > 5 ? pr.p : 0; // 断点续播
-    audio.src = toLocal(it.e.u);
-    audio.load();
-    sourceFresh = true;
-  }
+  backgroundResumeAt = null;
+  resetStallState();
+  resetPreload();
+  pendingSeek = savedPosition(it);
+  audio.src = toLocal(it.e.u);
+  audio.load();
+  sourceFresh = true;
   current = it;
   audio.playbackRate = settings.speed;
   writeLS(LS_CURRENT, { id: it.id });       // iOS 后台被回收后靠它把播放器摆回来
@@ -1889,16 +2191,28 @@ function play(it) {
 
 // 快速切集 / 暂停会把上一次 play() 的 promise 以 AbortError 打断，这是正常现象，
 // 报了反而像出错。真正的失败（格式不支持、源 404）才提示。
-function onPlayError(err) {
+function onPlayError(err, startedHidden) {
   if (err && err.name === 'AbortError') return;
+  diagEvent('playerr', { name: (err && err.name) || String(err), hidden: document.hidden ? 1 : 0 });
   clearPlayWatchdog();
   // 后台被拒绝（NotAllowedError）时保留播放意图：回到前台还能自动接上。
   // 这里若清掉 wantPlay，回前台 resumeIfNeeded() 会直接早退，就永远续不上了。
-  if (err && err.name === 'NotAllowedError' && document.hidden) return;
+  if (err && err.name === 'NotAllowedError' && startedHidden && document.hidden) {
+    backgroundResumeAt = null;
+    playDeniedHidden = true;
+    if (audio.paused) { setPlayIcon(false); syncPlaybackState(); }
+    return;
+  }
+  if (audio.error) {
+    if (document.hidden && backgroundResumeAt != null) return;
+    if (!stallTimer) scheduleResume('音频加载失败（code ' + audio.error.code + '）');
+    return;
+  }
+  backgroundResumeAt = null;
   // 没真正开始播，就把意图清掉，否则按钮会卡在"暂停"、下一次点击又被当成暂停
   wantPlay = false;
-  // 已经排了重试就别覆盖 —— error 事件给出的提示（还能重试几次）比这句有用
-  if (stallTimer) return;
+  if (audio.paused) { setPlayIcon(false); syncPlaybackState(); }
+  cancelResume();
   if (err && err.name === 'NotAllowedError') {
     setStatus('点播放继续');
     return;
@@ -2138,13 +2452,16 @@ if (pinToggle) pinToggle.addEventListener('click', () => {
 $('plPlay').addEventListener('click', () => {
   // 用"是否真的在响"而不是 wantPlay：iOS 上元素可能 play() 过却静音停住，
   // 这时点按钮应该重新拉起来，而不是再执行一次暂停。
-  if (isActuallyPlaying()) userPause();
+  if (wantPlay && (playWatchdog || isActuallyPlaying())) userPause();
   else requestPlay();
 });
 $('plBack').addEventListener('click', () => seekBy(-BACK_SEC));
 $('plFwd').addEventListener('click', () => seekBy(FWD_SEC));
 $('plClose').addEventListener('click', () => {
+  backgroundResumeAt = null;
   wantPlay = false;
+  playCall++;
+  playDeniedHidden = false;
   clearPlayWatchdog();
   cancelResume();
   resetPreload();
@@ -2158,6 +2475,8 @@ $('plClose').addEventListener('click', () => {
   try { audio.removeAttribute('src'); audio.load(); } catch (_) {}
   writeLS(LS_CURRENT, null);       // 主动关掉播放器：下次启动不用再摆回来
   current = null;
+  syncPlaybackState();
+  try { if ('mediaSession' in navigator) navigator.mediaSession.metadata = null; } catch (_) {}
   $('player').hidden = true;
   syncPlayerInset();
   render();
@@ -2232,41 +2551,90 @@ $('doneBtn').addEventListener('click', () => {
 
 // 切后台/关页面：落盘 + 推一次云端；回到前台先补一下播放（系统可能在后台
 // 掐掉或中断过），再顺手拉一次别的设备的新数据。
+function handleForeground(awayMs, fromPersisted, returnedFromHide) {
+  const now = Date.now();
+  if (!fromPersisted && !returnedFromHide && awayMs === 0 && now - lastForegroundAt < 400) return;
+  lastForegroundAt = now;
+  onForeground(awayMs);
+  if (returnedFromHide || fromPersisted || awayMs > 0) {
+    schedulePush(1500);   // 把后台期间记下的诊断事件一起带上去
+    if (Date.now() - lastPull > PULL_EVERY) syncPull();
+  }
+}
+
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
+    // 避免切到后台时计时器冻结，把仍在使用的音频会话留在 ambient。
+    if (rearmPending) armAudioSession();
+    diagEvent('hide');
     hiddenAt = Date.now();
+    wasHidden = true;
     saveProgress(true);
     updatePositionState(true);
   } else {
     const away = hiddenAt ? Date.now() - hiddenAt : 0;
+    const fromHide = wasHidden || hiddenAt > 0;
     hiddenAt = 0;
-    onForeground(away);
-    if (Date.now() - lastPull > PULL_EVERY) syncPull();
+    wasHidden = false;
+    diagEvent('show', { away: Math.round(away / 1000) });
+    handleForeground(away, false, fromHide);
   }
 });
 // iOS 的 PWA 从后台回来不一定触发 visibilitychange（页面可能整个被还原/进 bfcache），
 // 这两条一起兜住。系统也可能在后台丢掉 MediaSession 的 handler，一并补注册。
 function onForeground(awayMs) {
-  if (current) updateMediaSession(current);  // 后台可能把锁屏信息也丢了
-  syncPlaybackState();
+  diagEvent('foreground', { away: Math.round((awayMs || 0) / 1000) });
+  playDeniedHidden = false;
+  if (current) {
+    updateMediaSession(current, !isMediaAlive() || audio.paused);
+    syncPlaybackState();
+    updatePositionState(true);
+  } else {
+    syncPlaybackState();
+  }
   setupMediaSession();
-  // 回前台先做一次 ambient -> playback 的类别切换（WebKit bug 323104）。
-  // GPU 进程在后台重启时，Web 进程会缓存旧的类别：只重设 playback 会被去重，
-  // 元素看起来还在播、进度也在走，实际已经静音。切换是异步的，等它落地再续播。
-  // 即使当前是暂停状态也要拨（用户可能回来后才点播放），有播放器时才做，
-  // 避免一次启动就抢走别的 App 的播放类别。
-  if (current) rearmAudioSession(() => resumeIfNeeded(awayMs));
-  else resumeIfNeeded(awayMs);
+  // 保持仍在播放的系统会话。只有恢复尝试卡死时才重置音频类别。
+  resumeIfNeeded(awayMs);
   // 从后台回来时状态栏安全区可能变过（通话、热点），顺手重量一下
   syncBarsInset();
 }
 window.addEventListener('pageshow', (ev) => {
-  // bfcache 恢复出来的页面，媒体元素状态和冷启动一样不可信，按第一次播放处理
-  if (ev.persisted) { playedThisPage = false; hiddenAt = 0; }
-  onForeground(0);
+  diagEvent('pageshow', { persisted: ev.persisted ? 1 : 0 });
+  // 初次加载的 pageshow（persisted=false 且没进过后台）不需要走回前台恢复
+  if (!ev.persisted && !wasHidden && !hiddenAt) return;
+  const away = hiddenAt ? Date.now() - hiddenAt : 0;
+  const fromHide = wasHidden || hiddenAt > 0;
+  hiddenAt = 0;
+  wasHidden = false;
+  handleForeground(away, !!ev.persisted, fromHide);
 });
-window.addEventListener('focus', () => onForeground(0));
-window.addEventListener('pagehide', () => saveProgress(true));
+window.addEventListener('focus', () => {
+  if (document.hidden) return;
+  diagEvent('focus');
+  const away = hiddenAt ? Date.now() - hiddenAt : 0;
+  const fromHide = wasHidden || hiddenAt > 0;
+  hiddenAt = 0;
+  wasHidden = false;
+  handleForeground(away, false, fromHide);
+});
+window.addEventListener('pagehide', () => {
+  diagEvent('pagehide');
+  if (!hiddenAt) hiddenAt = Date.now();
+  wasHidden = true;
+  saveProgress(true);
+});
+window.addEventListener('online', () => {
+  if (!current || !wantPlay) return;
+  if (!audio.error && !needReload && !stallTimer && (!audio.paused && isMediaAlive())) return;
+  diagEvent('online-recover', { hidden: document.hidden ? 1 : 0 });
+  cancelResume();
+  resetStallState();
+  if (document.hidden) {
+    reloadAt(safeResumePos(0), false);
+  } else {
+    resumeIfNeeded(0);
+  }
+});
 
 setupMediaSession();
 
@@ -2349,9 +2717,7 @@ function restorePlayer() {
   playedThisPage = false;
   sourceFresh = false;
   showPlayer(hit);
-  // 页面重载或进程重建后，系统侧的类别可能还停在旧的 ambient；先拨一次，
-  // 用户点播放时就不会静音（WebKit bug 323104）。
-  rearmAudioSession();
+  setupMediaSession();
 }
 
 /* ================= 启动 ================= */
