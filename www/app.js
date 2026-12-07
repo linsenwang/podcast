@@ -26,7 +26,7 @@ const PUSH_EVERY = 20 * 1000;       // 播放中最多这么久推进一次云�
 const PULL_EVERY = 60 * 1000;       // 回到前台时，距上次拉取超过这么久才再拉
 // 真机诊断用：每次改播放逻辑都改一下这个标记，才能从同步文件里确认手机上
 // 跑的到底是哪一版（iOS 的 PWA 可能几天都不重新加载页面）。
-const BUILD = '2026-12-07.5';
+const BUILD = '2026-12-07.6-zero-rate';
 const LS_INDEX = 'podcast.index';
 const LS_SETTINGS = 'podcast.settings';
 const LS_PROGRESS = 'podcast.progress';
@@ -1161,6 +1161,13 @@ let playAttempt = 0;        // 每次播放尝试的编号，防止旧定时器�
 let playRetried = false;    // 当前尝试是否已经走过换源重试
 let playDeniedHidden = false; // 后台 play() 已收到 NotAllowedError，避免 canplay 重复撞墙
 let backgroundResumeAt = null; // 锁屏续播前的位置，实际时间推进后才清除
+// 后台暂停时把播放速率降到 0：元素保持 playing，媒体会话不会被拆掉，
+// 控制中心再点播放时只要恢复原速率就能接着出声。iOS 18.7 上真正 pause()
+// 之后，后台 play() 会 resolve、进度也走，但解码器不再出声（真机录音复现）。
+// 光降速率不够：后台停留久了 WebKit 会挂起媒体管线，恢复速率时间轴仍不动。
+// 暂停期间再放一条独立静音轨，让音频会话和管线一直有输出（真机录音验证）。
+let mediaPausedAtZeroRate = false;
+let keepAlive = null;
 let playCall = 0;          // 忽略之前的播放请求异步返回的失败
 let hiddenAt = 0;           // 切到后台的时间，回来时判断离开了多久
 let wasHidden = false;      // 页面是否进过后台，区分冷启动 pageshow 与真实回前台
@@ -1204,6 +1211,7 @@ function diagSnap() {
     err: audio.error ? audio.error.code : 0,
     h: document.hidden ? 1 : 0,
     wp: wantPlay ? 1 : 0,
+    zr: mediaPausedAtZeroRate ? 1 : 0,
     as: as ? (as.type || '?') : '-',
     ast: as ? (as.state || '-') : '-',
     ms: navigator.mediaSession ? (navigator.mediaSession.playbackState || '-') : '-',
@@ -1467,6 +1475,8 @@ function maybeWrapped(from, to) {
 // audio session 和缓冲，在 iOS 后台反而更容易把播放掐断。
 function reloadAt(pos, hard) {
   if (!current) return;
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   diagEvent('reload', { pos: Math.round(pos), hard: hard ? 1 : 0, hidden: document.hidden ? 1 : 0 });
   wantPlay = true;                 // 音频优先，刷新包别再来抢连接
   playDeniedHidden = false;
@@ -1497,6 +1507,9 @@ function reloadAt(pos, hard) {
 // 想继续播（锁屏播放键、回来点播放、从后台恢复）都走这里
 function requestPlay() {
   if (!current) return;
+  const fromZeroRate = mediaPausedAtZeroRate;
+  mediaPausedAtZeroRate = false;
+  if (fromZeroRate) keepAliveStop();
   armAudioSession();
   cancelResume();                      // 用户/系统主动操作了，撤掉待执行的自动重试
   wantPlay = true;
@@ -1532,6 +1545,15 @@ function requestPlay() {
   }
   if (at > 0 && audio.readyState < 1) pendingSeek = at;
   applyPendingSeek();
+  if (fromZeroRate) {
+    // 元素在 0 倍速期间从没 pause 过，恢复速率不会再派发 play/playing，
+    // 播放器图标和媒体会话状态得在这里补上。
+    setPlayIcon(true);
+    syncPlaybackState();
+    updatePositionState(true);
+    startSeekTicker();
+    diagEvent('zero-rate-resume');
+  }
   armPlayWatchdog(at, false);
   callPlay();
 }
@@ -1539,6 +1561,8 @@ function requestPlay() {
 // 用户主动暂停：清掉播放意图，回到前台时不会被自动恢复
 function userPause() {
   diagEvent('user-pause');
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   if (backgroundResumeAt != null) audio.playbackRate = settings.speed;
   backgroundResumeAt = null;
   wantPlay = false;
@@ -1649,6 +1673,8 @@ function resetStallState() {
 
 function stopPlaybackOnGiveUp(msg) {
   backgroundResumeAt = null;
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   wantPlay = false;
   clearPlayWatchdog();
   try { audio.pause(); } catch (_) {}
@@ -1889,7 +1915,8 @@ function seekBy(delta) {
 
 function syncPlaybackState() {
   if ('mediaSession' in navigator) {
-    navigator.mediaSession.playbackState = !current ? 'none' : (audio.paused ? 'paused' : 'playing');
+    navigator.mediaSession.playbackState = !current ? 'none'
+      : (audio.paused || mediaPausedAtZeroRate ? 'paused' : 'playing');
   }
 }
 
@@ -1916,8 +1943,31 @@ function setPlayIcon(playing) {
   $('plIcon').className = 'ico ' + (playing ? 'ico-pause' : 'ico-play');
   $('plPlay').setAttribute('aria-label', playing ? '暂停' : '播放');
 }
+// 后台 0 倍速暂停期间维持媒体会话用的静音轨。只 load 不主动播放；
+// 必须等主音频先出过声，iOS 才允许在后台 play() 它。
+function keepAlivePrepare() {
+  if (keepAlive) return;
+  keepAlive = new Audio(new URL('silence.mp3', document.baseURI).href);
+  keepAlive.loop = true;
+  keepAlive.preload = 'auto';
+  keepAlive.setAttribute('aria-hidden', 'true');
+  keepAlive.load();               // 前台正常播放时先取回来，第一次暂停就不用等网络
+}
+function keepAliveStart() {
+  keepAlivePrepare();
+  keepAlive.play().catch((err) => {
+    diagEvent('ka-reject', { name: (err && err.name) || '?' });
+  });
+}
+function keepAliveStop() {
+  if (!keepAlive || keepAlive.paused) return;
+  try { keepAlive.pause(); } catch (_) {}
+}
 audio.addEventListener('play', () => {
   if (!current || audio.paused) return;
+  // 0 倍速冻结期间元素本来就是 playing，不该因为一次内部 play 事件就恢复出声。
+  if (mediaPausedAtZeroRate) { try { audio.playbackRate = 0; } catch (_) {} return; }
+  keepAliveStop();
   wantPlay = true;    // 系统默认控件直接 play() 时也把意图接回来
   playDeniedHidden = false;
   lastPlayStartAt = Date.now();
@@ -1931,6 +1981,10 @@ audio.addEventListener('play', () => {
 });
 audio.addEventListener('playing', () => {
   if (!current || audio.paused) return;
+  // 缓冲恢复之类的内部事件不能把 0 倍速改回原速，否则会在后台偷偷出声。
+  if (mediaPausedAtZeroRate) { try { audio.playbackRate = 0; } catch (_) {} return; }
+  keepAliveStop();
+  keepAlivePrepare();              // 前台先把静音轨取回来，第一次后台暂停不用等网络
   diagEvent('playing');
   if (backgroundResumeAt != null && document.hidden && !playRetried && audio.playbackRate === settings.speed) {
     refreshBackgroundRate();
@@ -1954,6 +2008,8 @@ audio.addEventListener('playing', () => {
 });
 audio.addEventListener('pause', () => {
   if (!current || !audio.paused) return;
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   diagEvent('pause');
   stopSeekTicker();
   updateSeekBar();           // 停在准确位置，别留最后一帧
@@ -2099,7 +2155,34 @@ function setupMediaSession() {
     }
     requestPlay();
   });
-  on('pause', () => { diagEvent('ms-pause'); userPause(); });
+  on('pause', () => {
+    diagEvent('ms-pause');
+    // 后台暂停改走 0 倍速冻结：元素保持 playing，媒体会话和锁屏卡片都还在。
+    // 真正 pause() 之后，iOS 18.7 的后台 play() 会 resolve、进度也走，
+    // 但解码器不再出声；恢复速率这条路已经过真机数字录音验证。
+    if (!current || audio.paused || !document.hidden) { userPause(); return; }
+    try {
+      audio.playbackRate = 0;
+      if (audio.playbackRate !== 0) { userPause(); return; }
+    } catch (_) {
+      userPause();
+      return;
+    }
+    mediaPausedAtZeroRate = true;
+    keepAliveStart();
+    wantPlay = false;
+    backgroundResumeAt = null;
+    playCall++;                    // 让尚未返回的 play() 失败回调失效
+    clearPlayWatchdog();
+    cancelResume();
+    touchProgress(current.id, { p: audio.currentTime, d: displayDuration() });
+    saveProgress(true);
+    setPlayIcon(false);
+    syncPlaybackState();
+    updatePositionState(true);
+    setupMediaSession();
+    diagEvent('zero-rate-pause');
+  });
   on('seekbackward', (d) => { diagEvent('ms-back'); seekBy(-((d && d.seekOffset) || BACK_SEC)); });
   on('seekforward', (d) => { diagEvent('ms-fwd'); seekBy((d && d.seekOffset) || FWD_SEC); });
   // iOS 的锁屏进度条只认 seekto；没有它，拖动进度条完全没反应
@@ -2160,6 +2243,8 @@ function play(it) {
   }
 
   wantPlay = true;                         // 音频优先，刷新包别再来抢连接
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   playDeniedHidden = false;
   holdFeedsForPlayback();                  // 正在下载的条目包当场撤掉
   armAudioSession();                       // 必须在用户手势里、动音源之前
@@ -2260,7 +2345,8 @@ function nextEpisode() {
 // 只改播放速率和界面（同步合并回来时用，不刷新 settingsAt）
 function applySpeed(v) {
   settings.speed = v;
-  audio.playbackRate = v;
+  // 0 倍速冻结期间只记设置，别把速率改回非零——那会在后台偷偷恢复出声。
+  if (!mediaPausedAtZeroRate) audio.playbackRate = v;
   $('plSpeed').textContent = v + '×';
   for (const b of $('speedMenu').children) {
     if (b.dataset.v == null) continue;       // 「编辑…」没有倍速值
@@ -2459,6 +2545,8 @@ $('plBack').addEventListener('click', () => seekBy(-BACK_SEC));
 $('plFwd').addEventListener('click', () => seekBy(FWD_SEC));
 $('plClose').addEventListener('click', () => {
   backgroundResumeAt = null;
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
   wantPlay = false;
   playCall++;
   playDeniedHidden = false;

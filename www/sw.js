@@ -3,11 +3,13 @@
 
 // 图标被 SW 缓存优先接管了（见下面 cacheFirst），所以换图标必须提版本号，
 // 否则已经装过 PWA 的客户端会一直用缓存里那套旧图。
-const VERSION = 'podcast-v14';
+const VERSION = 'podcast-v15';
 const SYNC_PATH = new URL('sync/', self.registration.scope).pathname;
 const ICONS_PATH = new URL('icons/', self.registration.scope).pathname;
 const FONTS_PATH = new URL('fonts/', self.registration.scope).pathname;
 const THUMB_PATH = new URL('thumb', self.registration.scope).pathname;
+// 后台 0 倍速暂停时维持媒体会话的静音轨，必须离线可用
+const SILENCE_PATH = new URL('silence.mp3', self.registration.scope).pathname;
 
 const SHELL = [
   './',
@@ -15,6 +17,7 @@ const SHELL = [
   './app.js',
   './style.css',
   './manifest.webmanifest',
+  './silence.mp3',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png',
@@ -99,6 +102,13 @@ self.addEventListener('fetch', (e) => {
 
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return; // 封面图等第三方资源不拦
+
+  // 静音保活轨走外壳缓存：后台暂停时没有网络也必须能拿到。
+  // 放在下面的音频放行之前，否则 .mp3 会被整个跳过。
+  if (url.pathname === SILENCE_PATH) {
+    e.respondWith(cacheFirst(req));
+    return;
+  }
 
   // 音频不拦截：Range 请求交给浏览器原生处理，SW 插一脚会打断拖动跳转。
   // WebKit 上 request.destination 不一定拿得到，再按扩展名和 Range 头兜一层 ——
