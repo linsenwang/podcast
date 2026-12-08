@@ -515,10 +515,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .ep-left-drawer > button:active { filter: brightness(.9); }
 .ep-left-drawer .ico { width: 18px; height: 18px; }
-/* 橙黄底配深色字、紫底配白字，两种主题下都够对比 */
-.ep-pin { background: #f2a93b; color: #221a08; }
-.ep-pin[aria-pressed="true"] { background: #d98d20; }
-.ep-readall { background: #8558e8; color: #fff; }
+/* 橙底和紫底按钮都用白色图标；选择器要压过上面的 .ep-left-drawer > button */
+.ep-left-drawer > .ep-pin { background: #f2a93b; color: #fff; }
+.ep-left-drawer > .ep-pin[aria-pressed="true"] { background: #d98d20; }
+.ep-left-drawer > .ep-readall { background: #8558e8; color: #fff; }
 
 /* 列表里给被置顶的单集加一个小别针，说明它为什么排在最前 */
 .ep-pin-mark {
