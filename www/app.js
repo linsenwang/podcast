@@ -1558,18 +1558,22 @@ function requestPlay() {
   callPlay();
 }
 
-// 用户主动暂停：清掉播放意图，回到前台时不会被自动恢复
-function userPause() {
-  diagEvent('user-pause');
-  mediaPausedAtZeroRate = false;
-  keepAliveStop();
-  if (backgroundResumeAt != null) audio.playbackRate = settings.speed;
+function cancelPlaybackIntent() {
   backgroundResumeAt = null;
   wantPlay = false;
   playCall++;
   playDeniedHidden = false;
   clearPlayWatchdog();
   cancelResume();
+}
+
+// 用户主动暂停：清掉播放意图，回到前台时不会被自动恢复
+function userPause() {
+  diagEvent('user-pause');
+  mediaPausedAtZeroRate = false;
+  keepAliveStop();
+  if (backgroundResumeAt != null) audio.playbackRate = settings.speed;
+  cancelPlaybackIntent();
   audio.pause();
   syncPlaybackState();
   setupMediaSession();
@@ -2008,11 +2012,18 @@ audio.addEventListener('playing', () => {
 });
 audio.addEventListener('pause', () => {
   if (!current || !audio.paused) return;
+  // 耳机等系统控件可能直接暂停元素。保留换源、断流和结束时的恢复逻辑。
+  if (wantPlay && audio.readyState >= 1 && !audio.error && !audio.ended && !needReload) {
+    diagEvent('native-pause');
+    cancelPlaybackIntent();
+    touchProgress(current.id, { p: currentPosition(), d: displayDuration() });
+  }
   mediaPausedAtZeroRate = false;
   keepAliveStop();
   diagEvent('pause');
   stopSeekTicker();
   updateSeekBar();           // 停在准确位置，别留最后一帧
+  updateTimes();
   setPlayIcon(false);
   saveProgress(true);
   syncPlaybackState();
@@ -2111,7 +2122,7 @@ function setSeekFill(pct) {
    位置由 timeupdate / seeked 兜底。 */
 function tickSeek() {
   seekRaf = 0;
-  if (audio.paused || audio.ended || seeking || !current) return;
+  if (audio.paused || mediaPausedAtZeroRate || audio.ended || seeking || !current) return;
   updateSeekBar();
   seekRaf = requestAnimationFrame(tickSeek);
 }
@@ -2170,11 +2181,10 @@ function setupMediaSession() {
     }
     mediaPausedAtZeroRate = true;
     keepAliveStart();
-    wantPlay = false;
-    backgroundResumeAt = null;
-    playCall++;                    // 让尚未返回的 play() 失败回调失效
-    clearPlayWatchdog();
-    cancelResume();
+    cancelPlaybackIntent();
+    stopSeekTicker();
+    updateSeekBar();
+    updateTimes();
     touchProgress(current.id, { p: audio.currentTime, d: displayDuration() });
     saveProgress(true);
     setPlayIcon(false);
