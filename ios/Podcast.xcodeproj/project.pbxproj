@@ -1,0 +1,137 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		010000000000000000000001 = {isa = PBXBuildFile; fileRef = 020000000000000000000001; };
+		010000000000000000000002 = {isa = PBXBuildFile; fileRef = 020000000000000000000002; };
+		010000000000000000000003 = {isa = PBXBuildFile; fileRef = 020000000000000000000003; };
+		010000000000000000000004 = {isa = PBXBuildFile; fileRef = 020000000000000000000004; };
+		010000000000000000000005 = {isa = PBXBuildFile; fileRef = 020000000000000000000005; };
+		010000000000000000000009 = {isa = PBXBuildFile; fileRef = 020000000000000000000009; };
+		010000000000000000000006 = {isa = PBXBuildFile; fileRef = 020000000000000000000006; };
+
+		020000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+		020000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Playback.swift; sourceTree = "<group>"; };
+		020000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon-120.png"; sourceTree = "<group>"; };
+		020000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.html; path = index.html; sourceTree = "<group>"; };
+		020000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = app.js; sourceTree = "<group>"; };
+		020000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = text.css; path = style.css; sourceTree = "<group>"; };
+		020000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		020000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon-180.png"; sourceTree = "<group>"; };
+		020000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Podcast.app; sourceTree = BUILT_PRODUCTS_DIR; };
+
+		030000000000000000000001 = {
+			isa = PBXGroup;
+			children = (030000000000000000000002, 030000000000000000000003, 030000000000000000000004);
+			sourceTree = "<group>";
+		};
+		030000000000000000000002 = {
+			isa = PBXGroup;
+			children = (020000000000000000000001, 020000000000000000000002, 020000000000000000000003, 020000000000000000000009, 020000000000000000000007);
+			path = Podcast;
+			sourceTree = "<group>";
+		};
+		030000000000000000000003 = {
+			isa = PBXGroup;
+			children = (020000000000000000000004, 020000000000000000000005, 020000000000000000000006);
+			name = Web;
+			path = ../www;
+			sourceTree = "<group>";
+		};
+		030000000000000000000004 = {
+			isa = PBXGroup;
+			children = (020000000000000000000008);
+			name = Products;
+			sourceTree = "<group>";
+		};
+
+		040000000000000000000001 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (010000000000000000000001, 010000000000000000000002);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		040000000000000000000002 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (010000000000000000000003, 010000000000000000000004, 010000000000000000000005, 010000000000000000000006, 010000000000000000000009);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+
+		050000000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 060000000000000000000002;
+			buildPhases = (040000000000000000000001, 040000000000000000000002);
+			buildRules = ();
+			dependencies = ();
+			name = Podcast;
+			productName = Podcast;
+			productReference = 020000000000000000000008;
+			productType = "com.apple.product-type.application";
+		};
+		050000000000000000000002 = {
+			isa = PBXProject;
+			attributes = { LastUpgradeCheck = 2630; };
+			buildConfigurationList = 060000000000000000000001;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh-Hans;
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", en, Base);
+			mainGroup = 030000000000000000000001;
+			productRefGroup = 030000000000000000000004;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (050000000000000000000001);
+		};
+
+		060000000000000000000001 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (070000000000000000000001, 070000000000000000000002);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		060000000000000000000002 = {
+			isa = XCConfigurationList;
+			buildConfigurations = (070000000000000000000003, 070000000000000000000004);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		070000000000000000000001 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; };
+			name = Debug;
+		};
+		070000000000000000000002 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SWIFT_VERSION = 5.0; SWIFT_COMPILATION_MODE = wholemodule; };
+			name = Release;
+		};
+		070000000000000000000003 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = Podcast/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yangqian.podcast;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PODCAST_SERVER_URL = "https://powerlinux.taild6a905.ts.net:10000/";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		070000000000000000000004 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = Podcast/Info.plist;
+				PRODUCT_BUNDLE_IDENTIFIER = com.yangqian.podcast;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				PODCAST_SERVER_URL = "https://powerlinux.taild6a905.ts.net:10000/";
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+	};
+	rootObject = 050000000000000000000002;
+}

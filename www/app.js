@@ -39,6 +39,8 @@ const LS_LAMPORT = 'podcast.lamport';
 const LS_SYNC_SEEN = 'podcast.syncSeen'; // 已同步到的设备文件 mtime，下次只拉更新的
 const LS_DIAG = 'podcast.diag';     // 最近一段播放事件，跟同步一起上传，供真机排查
 
+const nativePlayback = window.webkit?.messageHandlers?.podcastPlayback || null;
+
 const $ = (id) => document.getElementById(id);
 const sentinel = $('sentinel');
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -390,7 +392,7 @@ function mergeDocs(docs) {
 // 同步可能在播放器已经摆回来之后才完成：把断点位置跟到最新。
 // 只处理"还没开始播、音源也还没装"的恢复态；用户播过或拖过之后就不要动。
 function syncRestoredPosition() {
-  if (!current || wantPlay || audio.getAttribute('src') || audio.readyState >= 1) return;
+  if (!current || wantPlay || nativeTrackID === current.id || audio.getAttribute('src') || audio.readyState >= 1) return;
   const pr = progress[current.id];
   const p = pr && !isFinished(pr) && pr.p > 0 ? pr.p : null;
   if (pendingSeek === p) return;
@@ -974,6 +976,8 @@ function render() {
   renderMore();
   fill();
 
+  if (nativePlayback) syncNativeQueue();
+
   $('empty').hidden = view.length > 0;
   if (!view.length) {
     if (!feeds.length) {
@@ -1233,7 +1237,7 @@ window.__podcastDiag = () => diag;
 // iOS 26 才暴露 state；18.7 上这个属性不存在，加了也只是为了记录。
 // 如果中断结束（interrupted -> inactive/active）且用户意图仍在播放，试着接回来。
 try {
-  if (navigator.audioSession && navigator.audioSession.addEventListener) {
+  if (!nativePlayback && navigator.audioSession && navigator.audioSession.addEventListener) {
     lastAsState = navigator.audioSession.state || '';
     navigator.audioSession.addEventListener('statechange', () => {
       const cur = navigator.audioSession.state || '';
@@ -1261,6 +1265,7 @@ function mediaDurationOk() {
 }
 // 显示/算百分比用的时长：媒体时长不可信就退回 feed 声明的，免得按错误总长算
 function displayDuration() {
+  if (nativePlayback) return (nativeState && nativeState.id === current?.id ? nativeState.duration : 0) || current?.e.d || 0;
   if (mediaDurationOk()) return audio.duration;
   return (current && current.e.d) || 0;
 }
@@ -1339,6 +1344,7 @@ function clearPlayWatchdog() {
 // 用 pendingSeek / 已保存的进度，别让界面显示成 0:00。
 function currentPosition() {
   if (pendingSeek != null) return pendingSeek;
+  if (nativePlayback) return nativeState && nativeState.id === current?.id ? nativeState.position : 0;
   return isFinite(audio.currentTime) ? Math.max(audio.currentTime, 0) : 0;
 }
 
@@ -1506,6 +1512,7 @@ function reloadAt(pos, hard) {
 
 // 想继续播（锁屏播放键、回来点播放、从后台恢复）都走这里
 function requestPlay() {
+  if (nativePlayback) { if (current) playNative(current); return; }
   if (!current) return;
   const fromZeroRate = mediaPausedAtZeroRate;
   mediaPausedAtZeroRate = false;
@@ -1569,6 +1576,7 @@ function cancelPlaybackIntent() {
 
 // 用户主动暂停：清掉播放意图，回到前台时不会被自动恢复
 function userPause() {
+  if (nativePlayback) { wantPlay = false; nativeCommand('pause'); return; }
   diagEvent('user-pause');
   mediaPausedAtZeroRate = false;
   keepAliveStop();
@@ -1871,6 +1879,7 @@ audio.addEventListener('waiting', () => diagEvent('waiting'));
 // force=false 时最多一秒上报一次：锁屏面板会自己按上次的位置外推，
 // 不需要跟着 timeupdate 每 250ms 喂一次，高频 IPC 反而更容易被系统挂起。
 function updatePositionState(force, posOverride) {
+  if (nativePlayback) return;
   if (!('mediaSession' in navigator) || !navigator.mediaSession.setPositionState) return;
   if (!current) return;
   const now = Date.now();
@@ -1897,6 +1906,18 @@ function seekTo(t) {
   const d = displayDuration();
   // 不要正好拖到 duration：loop 下会被当成回卷，自动跳到下一集。
   if (d > 0) t = Math.min(t, Math.max(0, d - 0.5));
+  if (nativePlayback) {
+    pendingSeek = t;
+    if (nativeTrackID === current.id) {
+      nativeCommand('seek', { position: t });
+    } else {
+      touchProgress(current.id, { p: t, d: d });
+      saveProgress(true);
+    }
+    updateTimes(t);
+    paintSeek(t, d);
+    return;
+  }
   seekNearEnd = d > 0 && t >= d - 1;  // 拖到结尾附近：这次的"回卷"按播完处理
   manualSeekAt = Date.now();          // 标记成本页主动定位，别被识别成自然播完
   pendingSeek = t;
@@ -1918,6 +1939,7 @@ function seekBy(delta) {
 }
 
 function syncPlaybackState() {
+  if (nativePlayback) return;
   if ('mediaSession' in navigator) {
     navigator.mediaSession.playbackState = !current ? 'none'
       : (audio.paused || mediaPausedAtZeroRate ? 'paused' : 'playing');
@@ -2136,6 +2158,7 @@ function stopSeekTicker() {
 }
 
 function updateMediaSession(it, force) {
+  if (nativePlayback) return;
   if (!('mediaSession' in navigator) || typeof MediaMetadata === 'undefined') return;
   const curMeta = navigator.mediaSession.metadata;
   if (!force && curMeta && curMeta.title === it.e.t && curMeta.artist === it.f.title) return;
@@ -2153,6 +2176,7 @@ function updateMediaSession(it, force) {
 // iOS 只认媒体进入 Now Playing 之后注册的 handler，只在启动时注册等于没注册。
 // 重复 setActionHandler 是幂等的，代价可以忽略。
 function setupMediaSession() {
+  if (nativePlayback) return;
   if (!('mediaSession' in navigator)) return;
   const on = (action, fn) => {
     // 不支持的 action 会抛 NotSupportedError，别让一个失败拖垮后面的注册
@@ -2243,6 +2267,7 @@ function showPlayer(it) {
 }
 
 function play(it) {
+  if (nativePlayback) { playNative(it); return; }
   const same = !!(current && current.id === it.id);
   // 点当前正在播的这一条不当作暂停：列表点两下很容易误触，
   // 暂停请用播放器上的按钮。已经在正常出声就别重复折腾元素。
@@ -2327,36 +2352,140 @@ function keyBefore(a, b) {
 
 // 播完自动接当前列表里的下一条：严格按照列表的显示顺序（置顶优先，其余按时间），
 // 这样播完置顶 1 会接着播置顶 2。筛了单个源就是同节目接续。
-function nextEpisode() {
-  if (!current) return null;
+function* upcomingEpisodes() {
+  if (!current) return;
   // 用排序键而不是数组下标定位：当前这条因为完播被隐藏了也照样能算出下一条
   const curKey = listOrderKey(current.id, current.e.p);
-  let best = null, bestKey = null;
   for (const f of feeds) {
     if (settings.feed && settings.feed !== f.id) continue;
     for (const e of f.episodes) {
       const id = epId(f.id, e);
       if (id === current.id || isFinished(progress[id])) continue;
       const key = listOrderKey(id, e.p);
-      if (!keyBefore(curKey, key)) continue;   // 只看列表里排在当前这条之后的
-      if (!bestKey || keyBefore(key, bestKey)) {
-        const pr = progress[id] || null;
-        bestKey = key;
-        best = {
-          id: id, e: e, f: f, pr: pr, fin: false,
-          pct: pr && pr.d > 0 ? Math.min(100, (pr.p / pr.d) * 100) : 0,
-        };
-      }
+      if (keyBefore(curKey, key)) yield { key, id, e, f };
     }
+  }
+}
+
+function nextEpisode() {
+  let best = null;
+  for (const episode of upcomingEpisodes()) {
+    if (!best || keyBefore(episode.key, best.key)) best = episode;
   }
   return best;
 }
+
+// WKWebView 负责界面和既有同步协议，锁屏命令、连播和断点落盘由 iOS 执行。
+let nativeState = null;
+let nativeTrackID = null;
+let nativeSequence = 0;
+let nativeRevision = 0;
+let nativeQueueJSON = '';
+let nativeReady = null;
+
+function nativeCommand(action, fields) {
+  nativePlayback.postMessage({ ...fields, action, sequence: ++nativeSequence });
+}
+
+function nativeEpisode(it) {
+  return {
+    id: it.id, url: toLocal(it.e.u), title: it.e.t, artist: it.f.title,
+    artwork: thumbUrl(it.e.i) || COVER_FALLBACK, duration: Number(it.e.d) || 0,
+    published: Number(it.e.p) || 0, position: savedPosition(it),
+  };
+}
+
+function playNative(it) {
+  const same = current?.id === it.id;
+  if (same && wantPlay) return;
+  const resumeLoaded = same && nativeTrackID === it.id;
+  const position = same ? currentPosition() : savedPosition(it);
+  current = it;
+  pendingSeek = position;
+  wantPlay = true;
+  writeLS(LS_CURRENT, { id: it.id });
+  holdFeedsForPlayback();
+  if (resumeLoaded) nativeCommand('play');
+  else {
+    nativeTrackID = it.id;
+    nativeCommand('load', { episode: { ...nativeEpisode(it), position }, speed: settings.speed });
+  }
+  setPlayIcon(true);
+  showPlayer(it);
+}
+
+function syncNativeQueue() {
+  if (!current || !feeds.length) return;
+  const upcoming = Array.from(upcomingEpisodes()).filter((it) => it.e.u);
+  upcoming.sort((a, b) => keyBefore(a.key, b.key) ? -1 : keyBefore(b.key, a.key) ? 1 : 0);
+  const episodes = upcoming.map(nativeEpisode);
+  const queueJSON = JSON.stringify([current.id, episodes]);
+  if (queueJSON === nativeQueueJSON) return;
+  nativeQueueJSON = queueJSON;
+  nativePlayback.postMessage({ action: 'queue', id: current.id, episodes });
+}
+
+if (nativePlayback) window.receivePodcastPlayback = (state) => {
+  let finished = false;
+  for (const entry of state.progress) {
+    if (entry.revision <= nativeRevision) continue;
+    touchProgress(entry.id, { p: entry.position, d: entry.duration });
+    if (entry.finished && progress[entry.id].f !== 1) {
+      setFinished(entry.id, true);
+      finished = true;
+    }
+    nativeRevision = entry.revision;
+  }
+  if (state.progress.length) {
+    // 本地保存成功后才允许原生播放器移除这批断点。
+    try {
+      localStorage.setItem(LS_PROGRESS, JSON.stringify(progress));
+      localStorage.setItem(LS_LAMPORT, JSON.stringify(lamport));
+      nativePlayback.postMessage({ action: 'ack', revision: nativeRevision });
+      schedulePush(PUSH_EVERY);
+    } catch (_) {}
+  }
+  if (nativeReady) { nativeReady(); nativeReady = null; }
+  if (state.sequence < nativeSequence) return;
+  const previous = nativeState;
+  nativeState = state;
+  nativeTrackID = state.id || null;
+  wantPlay = state.playing;
+  if (!state.id) return;
+  pendingSeek = null;
+  setPlayIcon(wantPlay);
+  if (current?.id !== state.id) {
+    const track = state.episode;
+    current = {
+      id: state.id,
+      e: { t: track.title, u: track.url, i: '', d: track.duration, p: track.published },
+      f: { title: track.artist },
+    };
+    writeLS(LS_CURRENT, { id: state.id });
+    showPlayer(current);
+    plImg.src = track.artwork || COVER_FALLBACK;
+  } else {
+    updateTimes();
+    if (!seeking) updateSeekBar();
+    if (finished) render();
+    else {
+      const bar = bars.get(current.id);
+      if (bar && state.duration > 0) {
+        bar.style.width = (Math.min(1, state.position / state.duration) * 100).toFixed(1) + '%';
+      }
+    }
+  }
+  if (state.error && state.error !== previous?.error) setStatus(state.error);
+  if (state.ended && !previous?.ended) setStatus('列表里没有可接着播的单集了');
+  if (previous?.playing && !state.playing && state.progress.length) schedulePush(1500);
+};
 
 // 只改播放速率和界面（同步合并回来时用，不刷新 settingsAt）
 function applySpeed(v) {
   settings.speed = v;
   // 0 倍速冻结期间只记设置，别把速率改回非零——那会在后台偷偷恢复出声。
-  if (!mediaPausedAtZeroRate) audio.playbackRate = v;
+  if (nativePlayback) nativePlayback.postMessage({ action: 'speed', speed: v });
+  else if (!mediaPausedAtZeroRate) audio.playbackRate = v;
   $('plSpeed').textContent = v + '×';
   for (const b of $('speedMenu').children) {
     if (b.dataset.v == null) continue;       // 「编辑…」没有倍速值
@@ -2546,6 +2675,11 @@ if (pinToggle) pinToggle.addEventListener('click', () => {
 });
 
 $('plPlay').addEventListener('click', () => {
+  if (nativePlayback) {
+    if (wantPlay) userPause();
+    else requestPlay();
+    return;
+  }
   // 用"是否真的在响"而不是 wantPlay：iOS 上元素可能 play() 过却静音停住，
   // 这时点按钮应该重新拉起来，而不是再执行一次暂停。
   if (wantPlay && (playWatchdog || isActuallyPlaying())) userPause();
@@ -2554,6 +2688,21 @@ $('plPlay').addEventListener('click', () => {
 $('plBack').addEventListener('click', () => seekBy(-BACK_SEC));
 $('plFwd').addEventListener('click', () => seekBy(FWD_SEC));
 $('plClose').addEventListener('click', () => {
+  if (nativePlayback) {
+    nativeCommand('clear');
+    nativeTrackID = null;
+    closeSpeedMenu();
+    closeSpeedEdit();
+    current = null;
+    pendingSeek = null;
+    wantPlay = false;
+    nativeQueueJSON = '';
+    writeLS(LS_CURRENT, null);
+    $('player').hidden = true;
+    syncPlayerInset();
+    render();
+    return;
+  }
   backgroundResumeAt = null;
   mediaPausedAtZeroRate = false;
   keepAliveStop();
@@ -2663,7 +2812,7 @@ function handleForeground(awayMs, fromPersisted, returnedFromHide) {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     // 避免切到后台时计时器冻结，把仍在使用的音频会话留在 ambient。
-    if (rearmPending) armAudioSession();
+    if (!nativePlayback && rearmPending) armAudioSession();
     diagEvent('hide');
     hiddenAt = Date.now();
     wasHidden = true;
@@ -2681,6 +2830,7 @@ document.addEventListener('visibilitychange', () => {
 // iOS 的 PWA 从后台回来不一定触发 visibilitychange（页面可能整个被还原/进 bfcache），
 // 这两条一起兜住。系统也可能在后台丢掉 MediaSession 的 handler，一并补注册。
 function onForeground(awayMs) {
+  if (nativePlayback) { syncBarsInset(); return; }
   diagEvent('foreground', { away: Math.round((awayMs || 0) / 1000) });
   playDeniedHidden = false;
   if (current) {
@@ -2722,6 +2872,7 @@ window.addEventListener('pagehide', () => {
   saveProgress(true);
 });
 window.addEventListener('online', () => {
+  if (nativePlayback) return;
   if (!current || !wantPlay) return;
   if (!audio.error && !needReload && !stallTimer && (!audio.paused && isMediaAlive())) return;
   diagEvent('online-recover', { hidden: document.hidden ? 1 : 0 });
@@ -2846,6 +2997,13 @@ async function boot() {
   // 播放器先用本地缓存摆回来，不排在同步/刷新后面
   restorePlayer();
 
+  if (nativePlayback) {
+    await Promise.race([new Promise((resolve) => {
+      nativeReady = resolve;
+      nativePlayback.postMessage({ action: 'ready' });
+    }), delay(SYNC_BOOT_WAIT_MS)]);
+  }
+
   // 同步优先，但启动只等一小会儿：拿到最新进度就够，慢的部分转到后台。
   await Promise.race([syncPull(), delay(SYNC_BOOT_WAIT_MS)]);
   await refresh(!hasCache);
@@ -2860,7 +3018,7 @@ async function boot() {
   // 别的设备下次同步才能拿到；置顶记录不多，一次 PUT 很便宜。
   if (Object.keys(pins).length) schedulePush(2500);
 
-  if ('serviceWorker' in navigator) {
+  if (!nativePlayback && 'serviceWorker' in navigator) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
 }
