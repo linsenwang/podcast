@@ -486,13 +486,13 @@ function imgUrl(u) {
 }
 // 封面一律走服务端的缩略图接口（见 podcast/thumbs/）：原站大图动不动上百 KB，
 // 让客户端每打开一次列表就去拉一批，既慢又跟音频抢带宽。
-// 服务端抓一次、缩到长边 200px 落盘，之后所有设备都拿这张小图。
+// 服务端抓一次、缩到长边 600px 落盘，之后所有设备都拿这张图。
 function thumbUrl(u) {
   const abs = imgUrl(u);
   if (!abs) return '';
   // 本来就在本站的（已经缩过的 / podsync 自己出的图）不必再绕一圈
   if (abs.indexOf(location.origin + '/') === 0) return abs;
-  return THUMB_BASE + '?u=' + encodeURIComponent(abs);
+  return THUMB_BASE + '?v=2&u=' + encodeURIComponent(abs);
 }
 function epId(feedId, ep) { return feedId + '/' + (ep.g || ep.u); }
 function isFinished(pr) {

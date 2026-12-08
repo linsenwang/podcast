@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""服务端封面缩略图：抓一次上游封面 → 缩到长边 200px → 落盘缓存，只把这张小图给客户端。
+"""服务端封面缩略图：抓一次上游封面 → 缩到长边 600px → 落盘缓存，只把这张图给客户端。
 
 为什么要有这个服务（而不是让前端直接 <img src="原图">）：
   1. bilibili 图床的封面是 1920x1080 的 jpg，单张 100KB+，手机上会和音频抢带宽；
@@ -12,7 +12,7 @@
 
 接口：
   GET /thumb?u=<URL-encoded 绝对 http/https 图片地址>
-      200 image/jpeg，长边 <=200px，quality 80，immutable 缓存头
+      200 image/jpeg，长边 <=600px，quality 88，immutable 缓存头
       400 参数缺失/不是 http(s)   403 主机不在白名单   404 其它路径
   GET /healthz  -> 200 纯文本
 上游抓失败时回一张 1x1 的 JPEG（见 PLACEHOLDER 那段注释），不给 5xx。
@@ -35,8 +35,8 @@ from PIL import Image
 LISTEN = os.environ.get('LISTEN', '127.0.0.1:8101')
 CACHE_DIR = os.environ.get('CACHE_DIR', '/app/cache')
 
-MAX_EDGE = 200          # 缩略图长边上限，列表里的封面用不着更大
-JPEG_QUALITY = 80
+MAX_EDGE = 600          # 兼顾高分屏和播放页封面清晰度
+JPEG_QUALITY = 88
 FETCH_TIMEOUT = 10      # 上游超时，超了就发占位图 —— 客户端不能被上游挂住
 FETCH_SLOTS = 4         # 同时在跑的上游抓取数上限，免得一屏封面同时打上游
 MAX_FETCH_BYTES = 12 * 1024 * 1024   # 上游异常大图直接放弃，别把内存吃满
@@ -91,9 +91,9 @@ def parse_target(raw):
 
 
 def cache_path(url):
-    """缓存文件名就是 sha1(url)：URL 里带 ?x-oss-process=... 之类的字符，
-    直接用 URL 当文件名不安全也不好查，哈希后落成固定长度的 .jpg。"""
-    return os.path.join(CACHE_DIR, hashlib.sha1(url.encode('utf-8')).hexdigest() + '.jpg')
+    """按 URL 和缩略图参数生成缓存名；处理参数变化时会自动重建旧缓存。"""
+    cache_key = '%d:%d:%s' % (MAX_EDGE, JPEG_QUALITY, url)
+    return os.path.join(CACHE_DIR, hashlib.sha1(cache_key.encode('utf-8')).hexdigest() + '.jpg')
 
 
 def fetch_upstream(url):
