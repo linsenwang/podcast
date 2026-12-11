@@ -1,5 +1,6 @@
 import AVFoundation
 import MediaPlayer
+import MediaToolbox
 import UIKit
 
 struct Episode: Codable {
@@ -38,8 +39,101 @@ struct PlaybackSnapshot: Encodable {
     let ended: Bool
     let position: Double
     let duration: Double
+    let volume: Float
+    let mixesWithMusic: Bool
     let error: String?
     let progress: [Bookmark]
+}
+
+private final class PodcastGain {
+    static let maximum: Float = 3
+
+    private let lock = NSLock()
+    private var gain: Float = 1
+
+    func update(_ gain: Float) {
+        lock.lock()
+        self.gain = gain
+        lock.unlock()
+    }
+
+    private final class TapState {
+        let control: PodcastGain
+        var gain: Float = 1
+        var supportsFormat = false
+
+        init(_ control: PodcastGain) { self.control = control }
+
+        func prepare(_ format: AudioStreamBasicDescription) {
+            supportsFormat = format.mFormatID == kAudioFormatLinearPCM
+                && format.mBitsPerChannel == 32
+                && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
+                && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
+        }
+
+        func process(_ buffers: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
+            guard supportsFormat, frames > 0 else { return }
+            // 渲染线程不能等待 UI 写入音量，下一个音频块再读取即可。
+            if control.lock.try() {
+                gain = control.gain
+                control.lock.unlock()
+            }
+            guard gain > 1 else { return }
+            for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+                guard let data = buffer.mData else { continue }
+                let samples = data.assumingMemoryBound(to: Float.self)
+                let count = min(frames * Int(buffer.mNumberChannels), Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
+                for index in 0..<count {
+                    let sample = samples[index] * gain
+                    let magnitude = abs(sample)
+                    if magnitude <= 0.8 {
+                        samples[index] = sample
+                    } else {
+                        // 软限幅，避免放大后直接削平峰值。
+                        let excess = magnitude - 0.8
+                        let limited = 0.8 + 0.2 * (excess / (0.2 + excess))
+                        samples[index] = sample < 0 ? -limited : limited
+                    }
+                }
+            }
+        }
+    }
+
+    func mixInput(for track: AVAssetTrack) -> AVMutableAudioMixInputParameters? {
+        let state = TapState(self)
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: Unmanaged.passUnretained(state).toOpaque(),
+            init: { _, info, storage in
+                guard let info else { return }
+                storage.pointee = Unmanaged<TapState>.fromOpaque(info).retain().toOpaque()
+            },
+            finalize: { tap in Unmanaged<TapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).release() },
+            prepare: { tap, _, format in
+                Unmanaged<TapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                    .prepare(format.pointee)
+            },
+            unprepare: nil,
+            process: { tap, frames, _, buffers, framesOut, flagsOut in
+                framesOut.pointee = 0
+                flagsOut.pointee = 0
+                guard MTAudioProcessingTapGetSourceAudio(tap, frames, buffers, flagsOut, nil, framesOut) == noErr else {
+                    framesOut.pointee = 0
+                    return
+                }
+                Unmanaged<TapState>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+                    .process(buffers, frames: framesOut.pointee)
+            }
+        )
+        var tap: MTAudioProcessingTap?
+        let status = withExtendedLifetime(state) {
+            MTAudioProcessingTapCreate(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+        }
+        guard status == noErr, let tap else { return nil }
+        let input = AVMutableAudioMixInputParameters(track: track)
+        input.audioTapProcessor = tap
+        return input
+    }
 }
 
 @MainActor
@@ -52,8 +146,11 @@ final class Playback {
     }
 
     private let storageKey = "podcast.native.playback"
+    private let volumeKey = "podcast.native.volume"
+    private let mixingKey = "podcast.native.mixWithMusic"
     private let session = AVAudioSession.sharedInstance()
     private let nowPlaying = MPNowPlayingInfoCenter.default()
+    private let gain = PodcastGain()
     private var player = AVPlayer()
     private var stored = StoredState()
     private var itemStatus: NSKeyValueObservation?
@@ -64,6 +161,7 @@ final class Playback {
     private var sessionObservers: [NSObjectProtocol] = []
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
     private var artworkTask: Task<Void, Never>?
+    private var audioMixTask: Task<Void, Never>?
     private var artwork: MPMediaItemArtwork?
     private var queue: ArraySlice<Episode> = []
     private var seekTarget: Double?
@@ -76,6 +174,8 @@ final class Playback {
     private var published = false
     private var wantsPlayback = false
     private var speed: Float = 2
+    private var volume: Float = 1
+    private var mixesWithMusic: Bool
     private var playbackError: String?
     private var episode: Episode?
     private var ended = false
@@ -83,6 +183,12 @@ final class Playback {
     var onChange: (() -> Void)?
 
     init() {
+        mixesWithMusic = UserDefaults.standard.bool(forKey: mixingKey)
+        if let savedVolume = UserDefaults.standard.object(forKey: volumeKey) as? NSNumber,
+           (0...PodcastGain.maximum).contains(savedVolume.floatValue) {
+            volume = savedVolume.floatValue
+        }
+        applyVolume()
         if let data = UserDefaults.standard.data(forKey: storageKey),
            let state = try? JSONDecoder().decode(StoredState.self, from: data) {
             stored = state
@@ -118,7 +224,8 @@ final class Playback {
 
     var snapshot: PlaybackSnapshot {
         PlaybackSnapshot(sequence: sequence, id: episode?.id, episode: episode, playing: wantsPlayback,
-                         ended: ended, position: position, duration: duration, error: playbackError,
+                         ended: ended, position: position, duration: duration, volume: volume,
+                         mixesWithMusic: mixesWithMusic, error: playbackError,
                          progress: stored.bookmarks.values.sorted { $0.revision < $1.revision })
     }
 
@@ -184,6 +291,56 @@ final class Playback {
         publishNowPlaying()
     }
 
+    func setVolume(_ value: Double) {
+        guard value.isFinite else { return }
+        volume = Float(min(max(value, 0), Double(PodcastGain.maximum)))
+        applyVolume()
+        UserDefaults.standard.set(volume, forKey: volumeKey)
+        onChange?()
+    }
+
+    private func applyVolume() {
+        player.volume = min(volume, 1)
+        gain.update(max(volume, 1))
+    }
+
+    func setMixesWithMusic(_ enabled: Bool) {
+        guard enabled != mixesWithMusic else { onChange?(); return }
+        if wantsPlayback {
+            player.pause()
+            defer {
+                if wantsPlayback && seekTarget == nil { player.playImmediately(atRate: speed) }
+            }
+            try? session.setActive(false, options: enabled ? .notifyOthersOnDeactivation : [])
+            do {
+                try activateSession(mixing: enabled)
+            } catch {
+                let message = "无法切换播放模式"
+                do {
+                    try activateSession(mixing: mixesWithMusic)
+                    playbackError = message
+                    changed()
+                } catch {
+                    fail(message + "，点播放重试")
+                }
+                return
+            }
+        } else if enabled && !interrupted {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        mixesWithMusic = enabled
+        UserDefaults.standard.set(enabled, forKey: mixingKey)
+        playbackError = nil
+        changed()
+    }
+
+    private func activateSession(mixing: Bool) throws {
+        try session.setCategory(.playback, mode: .spokenAudio,
+                                policy: mixing ? .default : .longFormAudio,
+                                options: mixing ? .mixWithOthers : [])
+        try session.setActive(true)
+    }
+
     func checkpoint() {
         saveBookmark()
     }
@@ -220,8 +377,7 @@ final class Playback {
         }
         rewindOnPlay = false
         do {
-            try session.setCategory(.playback, mode: .spokenAudio, policy: .longFormAudio)
-            try session.setActive(true)
+            try activateSession(mixing: mixesWithMusic)
         } catch {
             fail("无法开启音频会话，点播放重试")
             return
@@ -272,6 +428,15 @@ final class Playback {
         let item = AVPlayerItem(url: url)
         item.audioTimePitchAlgorithm = .timeDomain
         player.replaceCurrentItem(with: item)
+        audioMixTask = Task { [weak self, weak item] in
+            guard let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  !Task.isCancelled, let self, self.player.currentItem === item else { return }
+            let inputs = tracks.compactMap { self.gain.mixInput(for: $0) }
+            guard !inputs.isEmpty else { return }
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = inputs
+            item.audioMix = mix
+        }
         itemStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
             DispatchQueue.main.async {
                 guard let self, self.player.currentItem === item else { return }
@@ -310,6 +475,8 @@ final class Playback {
 
     private func detachItem() {
         seekRevision += 1
+        audioMixTask?.cancel()
+        audioMixTask = nil
         itemStatus = nil
         itemDuration = nil
         endObservers.forEach(NotificationCenter.default.removeObserver)
@@ -488,6 +655,7 @@ final class Playback {
         if let timeObserver { player.removeTimeObserver(timeObserver) }
         timeStatus = nil
         player = AVPlayer()
+        applyVolume()
         observePlayer()
     }
 

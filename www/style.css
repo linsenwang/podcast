@@ -346,25 +346,59 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .menu { background: var(--panel); }
 }
 
-/* 订阅源菜单：宽度跟按钮走，订阅多了在菜单内部滚动 */
-.feed-menu {
-  left: 0;
-  right: 0;
+/* 顶部选单使用同样的间距，列表较长时在选单内部滚动。 */
+.feed-menu, .filter-menu {
   top: calc(100% + 18px);
   max-height: min(50vh, 320px);
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+.feed-menu {
+  left: 0;
+  right: 0;
   transform-origin: top center;
 }
 .feed-menu .menu-item { color: var(--fg); overflow: hidden; text-overflow: ellipsis; }
 .feed-menu .menu-item.on { color: var(--fg); }
 
-/* 视图筛选下拉：和原来一样三个按钮，只是收起来，点「筛选」才展开 */
+/* 视图筛选和原生播放设置 */
 .filter-wrap { position: relative; flex: 0 0 auto; display: flex; align-items: center; }
 .filter-btn { flex: 0 0 auto; }
-.filter-menu { right: 0; top: calc(100% + 6px); min-width: 132px; }
-.filter-menu .menu-item { color: var(--dim); }
-.filter-menu .menu-item.on { color: var(--fg); }
+.filter-menu {
+  right: 0;
+  width: min(224px, calc(100vw - 68px));
+}
+.filter-group:not([hidden]) { display: grid; gap: var(--menu-gap); }
+.filter-group-label { padding: 4px 12px 2px; color: var(--dim); font-size: 11px; }
+.filter-group .menu-item:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.filter-group .menu-item:active { background: var(--pressed); }
+.filter-value { color: var(--dim); font-size: 13px; }
+.filter-switch {
+  position: relative;
+  flex: 0 0 32px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--track);
+}
+.filter-switch::after {
+  content: "";
+  position: absolute;
+  inset: 2px auto 2px 2px;
+  width: 14px;
+  border-radius: 50%;
+  background: var(--dim);
+  transition: transform .15s;
+}
+.filter-group [aria-checked="true"] .filter-switch { background: var(--accent); }
+.filter-group [aria-checked="true"] .filter-switch::after {
+  transform: translateX(14px);
+  background: var(--on-accent);
+}
 .chip {
   flex: 0 0 auto;
   white-space: nowrap;
@@ -602,9 +636,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .pl-title { font-size: var(--main-font-size); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pl-sub { font-size: var(--dim-font-size); color: var(--dim); white-space: pre-wrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* ---------- 进度条（自绘） ---------- */
+/* ---------- 播放进度和音量（自绘） ---------- */
 /* 不用原生 accent-color：各端轨道的粗细/圆角/拖柄大小都不一样。这里统一成
-   4px 轨道 + 12px 拖柄，已播部分靠 --pct（由 app.js 更新）在轨道上涂色。 */
+   4px 轨道，填充宽度由 app.js 更新 --pct。音量条显示 12px 拖柄。 */
 .pl-seek {
   -webkit-appearance: none;
   appearance: none;
@@ -629,11 +663,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
   margin-top: -4px;                /* (轨道 4 - 拖柄 12) / 2 */
   border: 0;
   border-radius: 50%;
-  background: var(--on-accent);
-  /* box-shadow: 0 1px 4px rgba(0, 0, 0, .45); */
+  background: var(--accent);
   box-shadow: none;
-  display: none;
 }
+#plSeek::-webkit-slider-thumb { display: none; }
 .pl-seek:active::-webkit-slider-thumb { transform: scale(1.15); }
 
 /* Firefox 的已播进度是单独的伪元素，不用 --pct */
@@ -652,8 +685,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .pl-seek:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px var(--sel); }
 
 .pl-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.pl-time { font-size: var(--dim-font-size); color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pl-time { font-size: var(--dim-font-size); color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pl-btns { display: flex; align-items: center; gap: 8px; }
+.pl-volume-wrap { position: relative; }
+.pl-volume:not([hidden]) {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: 2px 10px;
+  right: 0;
+  bottom: calc(100% + 8px);
+  width: 190px;
+  padding: 9px 12px 4px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.pl-volume { --menu-shift: 4px; transform-origin: bottom right; }
+.pl-volume .pl-seek { grid-column: 1 / -1; height: 32px; margin: 0; }
+.pl-volume span { color: var(--dim); }
 
 .play-btn {
   width: var(--btn-height);

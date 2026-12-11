@@ -2387,6 +2387,51 @@ function nativeCommand(action, fields) {
   nativePlayback.postMessage({ ...fields, action, sequence: ++nativeSequence });
 }
 
+const volumeInput = $('plVolume');
+const volumeControl = $('plVolumeControl');
+const volumeButton = $('plVolumeButton');
+const volumePanel = $('plVolumePanel');
+const mixButton = $('mixBtn');
+
+function showPodcastVolume(percent) {
+  const label = `${percent}%`;
+  volumeInput.value = percent;
+  volumeInput.setAttribute('aria-valuetext', label);
+  volumeInput.style.setProperty('--pct', `${percent / Number(volumeInput.max) * 100}%`);
+  $('plVolumeValue').textContent = label;
+}
+
+function setVolumePanelOpen(open) {
+  volumePanel.hidden = !open;
+  volumeButton.setAttribute('aria-expanded', String(open));
+}
+
+if (nativePlayback) {
+  const filter = $('filterBtn');
+  filter.title = '设置';
+  filter.setAttribute('aria-label', '设置');
+  volumeControl.parentElement.prepend($('plSpeed').parentElement);
+  mixButton.addEventListener('click', () => {
+    const enabled = mixButton.getAttribute('aria-checked') !== 'true';
+    mixButton.setAttribute('aria-checked', String(enabled));
+    nativeCommand('mixing', { mixesWithMusic: enabled });
+  });
+  volumeButton.addEventListener('click', () => setVolumePanelOpen(volumePanel.hidden));
+  volumeInput.addEventListener('input', () => {
+    const percent = volumeInput.valueAsNumber;
+    showPodcastVolume(percent);
+    nativeCommand('volume', { volume: percent / 100 });
+  });
+  document.addEventListener('click', (ev) => {
+    if (!volumePanel.hidden && !volumeControl.contains(ev.target)) setVolumePanelOpen(false);
+  });
+  volumeControl.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape' || volumePanel.hidden) return;
+    setVolumePanelOpen(false);
+    volumeButton.focus();
+  });
+}
+
 function nativeEpisode(it) {
   return {
     id: it.id, url: toLocal(it.e.u), title: it.e.t, artist: it.f.title,
@@ -2447,6 +2492,14 @@ if (nativePlayback) window.receivePodcastPlayback = (state) => {
   }
   if (nativeReady) { nativeReady(); nativeReady = null; }
   if (state.sequence < nativeSequence) return;
+  mixButton.setAttribute('aria-checked', String(state.mixesWithMusic));
+  $('playbackSettings').hidden = false;
+  const volume = Math.round(state.volume * 100);
+  if (volumeControl.hidden || volumeInput.valueAsNumber !== volume) showPodcastVolume(volume);
+  if (volumeControl.hidden) {
+    volumeControl.hidden = false;
+    syncPlayerInset();
+  }
   const previous = nativeState;
   nativeState = state;
   nativeTrackID = state.id || null;
@@ -2689,6 +2742,7 @@ $('plBack').addEventListener('click', () => seekBy(-BACK_SEC));
 $('plFwd').addEventListener('click', () => seekBy(FWD_SEC));
 $('plClose').addEventListener('click', () => {
   if (nativePlayback) {
+    setVolumePanelOpen(false);
     nativeCommand('clear');
     nativeTrackID = null;
     closeSpeedMenu();
@@ -2772,7 +2826,6 @@ $('speedInput').addEventListener('keydown', (ev) => {
 
 $('feedBtn').addEventListener('click', toggleFeedMenu);
 
-// 筛选下拉：里面还是原来那三个按钮，点「筛选」才展开
 $('filterBtn').addEventListener('click', toggleFilterMenu);
 
 $('sortBtn').addEventListener('click', () => {
@@ -2893,10 +2946,9 @@ document.addEventListener('gesturestart', (e) => e.preventDefault());
 document.addEventListener('gesturechange', (e) => e.preventDefault());
 
 function syncToolbar() {
-  $('sortBtn').textContent = settings.sortDesc ? '↓ 最新在前' : '↑ 最早在前';
-  $('hideBtn').classList.toggle('on', settings.hideFinished);
+  const sortValue = $('sortValue') || $('sortBtn');
+  sortValue.textContent = settings.sortDesc ? '最新在前' : '最早在前';
   $('hideBtn').setAttribute('aria-checked', String(settings.hideFinished));
-  $('doneBtn').classList.toggle('on', !!settings.doneView);
   $('doneBtn').setAttribute('aria-checked', String(!!settings.doneView));
   // 完播视图自带固定排序、也只看完播过的，那两个开关在这个视图里没意义，先收起来
   $('sortBtn').hidden = !!settings.doneView;

@@ -60,13 +60,27 @@
       <div id="feedMenu" class="menu feed-menu" role="menu" aria-label="订阅源" hidden></div>
     </div>
     <button id="pinToggle" class="icon-btn" type="button" title="置顶" aria-label="置顶" aria-expanded="false" hidden><span class="ico ico-pin-outline"></span></button>
-    <!-- 排序 / 隐藏已完播 / 最近完播收进一个下拉，点「筛选」才展开 -->
     <div class="filter-wrap">
-      <button id="filterBtn" class="icon-btn filter-btn" type="button" title="筛选" aria-label="筛选" aria-haspopup="true" aria-expanded="false"><span class="ico ico-filter"></span></button>
+      <button id="filterBtn" class="icon-btn filter-btn" type="button" title="筛选" aria-label="筛选" aria-controls="filterMenu" aria-expanded="false"><span class="ico ico-filter"></span></button>
       <div id="filterMenu" class="menu filter-menu" hidden>
-        <button id="sortBtn" class="menu-item" type="button" aria-label="排序方式"></button>
-        <button id="hideBtn" class="menu-item" type="button" role="switch" aria-checked="true">隐藏已完播</button>
-        <button id="doneBtn" class="menu-item" type="button" role="switch" aria-checked="false">最近完播</button>
+        <div class="filter-group" role="group" aria-labelledby="listSettingsLabel">
+          <div id="listSettingsLabel" class="filter-group-label">列表</div>
+          <button id="sortBtn" class="menu-item" type="button">
+            <span>排序</span><span id="sortValue" class="filter-value">最新在前</span>
+          </button>
+          <button id="hideBtn" class="menu-item" type="button" role="switch" aria-checked="true">
+            <span>隐藏已完播</span><span class="filter-switch" aria-hidden="true"></span>
+          </button>
+          <button id="doneBtn" class="menu-item" type="button" role="switch" aria-checked="false">
+            <span>最近完播</span><span class="filter-switch" aria-hidden="true"></span>
+          </button>
+        </div>
+        <div id="playbackSettings" class="filter-group" role="group" aria-labelledby="playbackSettingsLabel" hidden>
+          <div id="playbackSettingsLabel" class="filter-group-label">播放</div>
+          <button id="mixBtn" class="menu-item" type="button" role="switch" aria-checked="false">
+            <span>同时播放</span><span class="filter-switch" aria-hidden="true"></span>
+          </button>
+        </div>
       </div>
     </div>
     <button id="refresh" class="icon-btn" title="刷新全部订阅" aria-label="刷新"><span class="ico ico-refresh"></span></button>
@@ -109,6 +123,17 @@
       <div class="speed-wrap">
         <button id="plSpeed" class="speed-btn" title="倍速" aria-label="播放倍速" aria-haspopup="menu" aria-expanded="false">2×</button>
         <div id="speedMenu" class="menu speed-menu" role="menu" aria-label="播放倍速" hidden></div>
+      </div>
+      <div id="plVolumeControl" class="pl-volume-wrap" hidden>
+        <button id="plVolumeButton" class="icon-btn" type="button" title="播客音量" aria-label="播客音量" aria-controls="plVolumePanel" aria-expanded="false">
+          <!-- Google Material Symbols Outlined, volume_up -->
+          <svg width="24" height="24" viewBox="0 -960 960 960" fill="currentColor" aria-hidden="true"><path d="M560-131v-82q90-26 145-100t55-168q0-94-55-168T560-749v-82q124 28 202 125.5T840-481q0 127-78 224.5T560-131ZM120-360v-240h160l200-200v640L280-360H120Zm440 40v-322q47 22 73.5 66t26.5 96q0 51-26.5 94.5T560-320ZM400-606l-86 86H200v80h114l86 86v-252ZM300-480Z"/></svg>
+        </button>
+        <div id="plVolumePanel" class="menu pl-volume" hidden>
+          <label for="plVolume">播客音量</label>
+          <span id="plVolumeValue" aria-hidden="true">100%</span>
+          <input id="plVolume" class="pl-seek" type="range" min="0" max="300" step="1" value="100" aria-valuetext="100%">
+        </div>
       </div>
     </div>
   </div>

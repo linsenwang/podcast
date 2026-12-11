@@ -31,6 +31,8 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
         let episodes: [Episode]?
         let id: String?
         let speed: Double?
+        let volume: Double?
+        let mixesWithMusic: Bool?
         let position: Double?
         let revision: Int?
     }
@@ -131,6 +133,10 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
             if let position = command.position { playback.seek(to: position) }
         case "speed":
             if let speed = command.speed { playback.setSpeed(speed) }
+        case "volume":
+            if let volume = command.volume { playback.setVolume(volume) }
+        case "mixing":
+            if let enabled = command.mixesWithMusic { playback.setMixesWithMusic(enabled) }
         case "ack":
             if let revision = command.revision { playback.acknowledge(revision) }
         default: break

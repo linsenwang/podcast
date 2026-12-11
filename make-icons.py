@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成 PWA 图标（波形图案）。改了样式重跑一次即可：
+"""生成 PWA 和 iOS 原生 App 的波形图标。改了样式重跑一次即可：
     python3 podcast/make-icons.py
 """
 import os
@@ -7,6 +7,7 @@ from PIL import Image, ImageDraw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, 'www', 'icons')
+IOS_OUT = os.path.join(HERE, 'ios', 'Podcast')
 
 BG = (15, 17, 21, 255)
 ACCENT = (79, 140, 255, 255)
@@ -38,8 +39,8 @@ def render(size, radius_ratio, scale):
     return img.resize((size, size), Image.LANCZOS)
 
 
-def save(img, name):
-    path = os.path.join(OUT, name)
+def save(img, name, directory=OUT):
+    path = os.path.join(directory, name)
     img.save(path, 'PNG', optimize=True)
     print('写出', path, os.path.getsize(path), 'bytes')
 
@@ -49,3 +50,7 @@ save(render(192, 0.22, 0.60), 'icon-192.png')
 save(render(512, 0.22, 0.60), 'icon-512.png')
 save(render(512, 0.0, 0.50), 'icon-maskable-512.png')   # 内容留在中间安全区
 save(render(180, 0.0, 0.60), 'apple-touch-icon.png')    # iOS 不认透明和圆角
+
+# 原生 iOS 图标用满幅不透明底色，由系统裁成圆角。
+for size in (120, 180):
+    save(render(size, 0.0, 0.60).convert('RGB'), f'AppIcon-{size}.png', IOS_OUT)
