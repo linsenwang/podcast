@@ -70,6 +70,8 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // 列表在网页内部滚动，外层回弹会把底部播放器一起拉走。
+        webView.scrollView.bounces = false
         webView.isOpaque = false
         webView.backgroundColor = UIColor(white: 0.09, alpha: 1)
         self.webView = webView

@@ -81,6 +81,9 @@
 html, body {
   margin: 0;
   height: 100%;
+  /* 滚动留给列表和菜单，避免拖动浮层时移动整个视口。 */
+  overflow: hidden;
+  overscroll-behavior: none;
   /* 禁掉双击缩放；双指缩放由 index.html 的 viewport 和 app.js 里的
      gesturestart 拦截一起兜住（iOS 不认 user-scalable=no） */
   touch-action: manipulation;
@@ -123,7 +126,6 @@ body {
   font: 15px/1.45 "Sarasa Mono SC", -apple-system, BlinkMacSystemFont, "Segoe UI",
         "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
-  overscroll-behavior-y: none;
 }
 
 /* iOS 26.0 的 100dvh 会比真实屏幕矮一截（26.1 修过，后来又回归过），独立模式下
@@ -416,7 +418,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
    列表内容从它们底下滚过，毛玻璃才有东西可模糊。留出两条浮层的高度以免遮挡内容。 */
 .list {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
+  overscroll-behavior-y: contain;
   /* 别加 -webkit-overflow-scrolling: touch。它会把列表提成独立的合成滚动层，
      iOS 上这一层会留旧绘制结果：播放器/画布换了颜色，要等下一次整页重绘
      （拖顶栏、播放器）才生效，表现就是底部一条空白死活不消失。
@@ -605,6 +609,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
    毛玻璃才有的可模糊。 */
 .player {
   position: absolute;
+  /* 拖动播放器不平移页面，两个 range 仍由浏览器处理。 */
+  touch-action: none;
   left: 0;
   right: 0;
   bottom: 0;
@@ -666,7 +672,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background: var(--accent);
   box-shadow: none;
 }
-#plSeek::-webkit-slider-thumb { display: none; }
+/* 保留拖柄的触摸区域，平时只显示已播轨道。 */
+#plSeek:not(:active):not(:focus-visible)::-webkit-slider-thumb { opacity: 0; }
 .pl-seek:active::-webkit-slider-thumb { transform: scale(1.15); }
 
 /* Firefox 的已播进度是单独的伪元素，不用 --pct */
@@ -732,6 +739,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* 倍速选择：点速度数字，在按钮上方弹出预设列表 */
 .speed-wrap { position: relative; }
 .speed-menu {
+  max-height: 50vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   right: 0;
   bottom: calc(100% + 8px);
   min-width: 88px;
