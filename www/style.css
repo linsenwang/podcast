@@ -609,7 +609,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
    毛玻璃才有的可模糊。 */
 .player {
   position: absolute;
-  /* 拖动播放器不平移页面，两个 range 仍由浏览器处理。 */
+  /* 拖动播放器不平移页面，音量滑块仍由浏览器处理。 */
   touch-action: none;
   left: 0;
   right: 0;
@@ -642,9 +642,24 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .pl-title { font-size: var(--main-font-size); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pl-sub { font-size: var(--dim-font-size); color: var(--dim); white-space: pre-wrap; overflow: hidden; text-overflow: ellipsis; }
 
-/* ---------- 播放进度和音量（自绘） ---------- */
-/* 不用原生 accent-color：各端轨道的粗细/圆角/拖柄大小都不一样。这里统一成
-   4px 轨道，填充宽度由 app.js 更新 --pct。音量条显示 12px 拖柄。 */
+/* 播放进度只读，保留原有的 28px 占位。 */
+#plSeek {
+  display: block;
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 12px 0;
+  border: 0;
+  border-radius: 2px;
+  overflow: hidden;
+  background: var(--track);
+}
+#plSeek::-webkit-progress-bar { background: var(--track); }
+#plSeek::-webkit-progress-value { background: var(--accent); }
+#plSeek::-moz-progress-bar { background: var(--accent); }
+
+/* 音量滑块 */
 .pl-seek {
   -webkit-appearance: none;
   appearance: none;
@@ -672,8 +687,6 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background: var(--accent);
   box-shadow: none;
 }
-/* 保留拖柄的触摸区域，平时只显示已播轨道。 */
-#plSeek:not(:active):not(:focus-visible)::-webkit-slider-thumb { opacity: 0; }
 .pl-seek:active::-webkit-slider-thumb { transform: scale(1.15); }
 
 /* Firefox 的已播进度是单独的伪元素，不用 --pct */

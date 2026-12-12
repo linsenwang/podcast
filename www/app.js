@@ -1171,7 +1171,6 @@ if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
 
 let pendingSeek = null;
 let issuedSeek = null;     // 当前进行中的定位目标
-let seeking = false;
 let seekRaf = 0;           // 播放中推进进度条的 rAF 句柄（见 startSeekTicker）
 let stallTimer = 0;
 let stallRetry = 0;
@@ -1882,7 +1881,7 @@ audio.addEventListener('timeupdate', () => {
   lastTimeAt = Date.now();
   const d = displayDuration();
   if (!d) return;
-  if (!seeking) updateSeekBar();
+  updateSeekBar();
   updateTimes();
 
   touchProgress(current.id, { p: audio.currentTime, d: d });
@@ -1934,7 +1933,7 @@ function updatePositionState(force, posOverride) {
   } catch (_) {}
 }
 
-// 定位的唯一入口：锁屏拖动、±10/30 秒、页内进度条都走它。
+// 定位的唯一入口：锁屏拖动、快进和后退都走它。
 // 元数据还没到时先记进 pendingSeek（loadedmetadata 会应用），
 // 否则 currentTime 赋值会被元素直接丢掉。
 function seekTo(t) {
@@ -2164,24 +2163,15 @@ function updateSeekBar() {
 
 // 值没变就不碰 DOM：长音频里 1000 级刻度每帧只走一小格，没必要重绘轨道
 function paintSeek(pos, d) {
-  const v = d > 0 ? String(Math.round((pos / d) * 1000)) : '0';
   const seek = $('plSeek');
-  if (seek.value === v) return;
-  seek.value = v;
-  setSeekFill(Number(v) / 10);
+  const v = d > 0 ? Math.round((pos / d) * seek.max) : 0;
+  if (seek.value !== v) seek.value = v;
 }
 
-// 自绘进度条靠 --pct 涂出已播部分（见 style.css 的 .pl-seek）
-function setSeekFill(pct) {
-  $('plSeek').style.setProperty('--pct', Math.min(100, Math.max(0, pct)) + '%');
-}
-
-/* 播放中进度条按屏幕刷新率推进：timeupdate 只有 ~4Hz，只靠它拖柄是一跳一跳的
-   （短音频尤其明显，一次就是好几格）。暂停、拖动、切集时停掉，
-   位置由 timeupdate / seeked 兜底。 */
+// 播放时按屏幕刷新率推进进度条，暂停或切集时由 timeupdate / seeked 兜底。
 function tickSeek() {
   seekRaf = 0;
-  if (audio.paused || mediaPausedAtZeroRate || audio.ended || seeking || !current) return;
+  if (audio.paused || mediaPausedAtZeroRate || audio.ended || !current) return;
   updateSeekBar();
   seekRaf = requestAnimationFrame(tickSeek);
 }
@@ -2556,7 +2546,7 @@ if (nativePlayback) window.receivePodcastPlayback = (state) => {
     plImg.src = track.artwork || COVER_FALLBACK;
   } else {
     updateTimes();
-    if (!seeking) updateSeekBar();
+    updateSeekBar();
     if (finished) render();
     else {
       const bar = bars.get(current.id);
@@ -2854,19 +2844,6 @@ $('plClose').addEventListener('click', () => {
 document.querySelector('.pl-top').addEventListener('click', (ev) => {
   if (ev.target.closest('button')) return;
   jumpToPlaying();
-});
-
-const seek = $('plSeek');
-seek.addEventListener('input', () => {
-  seeking = true;
-  // 拖动时 value 先动、timeupdate 还没到：涂色跟着手指走，别等音频
-  setSeekFill(Number(seek.value) / 10);
-});
-seek.addEventListener('change', () => {
-  const d = displayDuration();
-  if (d > 0) seekTo((Number(seek.value) / 1000) * d);
-  seeking = false;
-  startSeekTicker();          // 拖动期间 rAF 停了，松手后接着平滑推进
 });
 
 // 点速度数字弹出预设菜单；点页面别处收起
