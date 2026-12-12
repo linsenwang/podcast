@@ -36,7 +36,7 @@ const LS_DEVICE = 'podcast.device';
 const LS_SETTINGS_AT = 'podcast.settingsAt';
 const LS_SETTINGS_V = 'podcast.settingsV';
 const LS_LAMPORT = 'podcast.lamport';
-const LS_SYNC_SEEN = 'podcast.syncSeen'; // 已同步到的设备文件 mtime，下次只拉更新的
+const LS_SYNC_SEEN = 'podcast.syncSeenV2'; // 已同步到的设备文件 mtime，下次只拉更新的
 const LS_DIAG = 'podcast.diag';     // 最近一段播放事件，跟同步一起上传，供真机排查
 
 const nativePlayback = window.webkit?.messageHandlers?.podcastPlayback || null;
@@ -229,7 +229,7 @@ async function fetchSync(url, opts) {
 }
 
 async function syncPush() {
-  if (pushing) return;
+  if (pushing) { schedulePush(1500); return; }
   pushing = true;
   try {
     const res = await fetchSync(SYNC_BASE + DEVICE_FILE, {
@@ -276,12 +276,12 @@ async function syncPull() {
     const files = (Array.isArray(list) ? list : [])
       .filter((f) => f && f.type === 'file' && /^dev-[a-z0-9]+\.json$/.test(f.name))
       .map((f) => ({ name: f.name, mtime: Date.parse(f.mtime) || 0 }))
-      .filter((f) => f.name !== DEVICE_FILE);
+      .filter((f) => !syncSeen || f.name !== DEVICE_FILE);
     if (!files.length) return;
 
-    // 只拉上次同步之后变过的文件；第一次同步（syncSeen=0）还是全量。
-    // 用严格大于：mtime 与水位相同的就是已经拿过的那份。
-    const todo = files.filter((f) => !syncSeen || f.mtime > syncSeen);
+    // 升级后全量核对一次（含自己的备份）。WebDAV 的 mtime 只有秒精度，
+    // 同一秒写入的其他记录也要复查，逻辑版本会过滤重复数据。
+    const todo = files.filter((f) => !syncSeen || f.mtime >= syncSeen);
     todo.sort((a, b) => b.mtime - a.mtime);
 
     let failed = false;
@@ -495,6 +495,20 @@ function thumbUrl(u) {
   return THUMB_BASE + '?v=2&u=' + encodeURIComponent(abs);
 }
 function epId(feedId, ep) { return feedId + '/' + (ep.g || ep.u); }
+// 置顶时列表缓存可能仍指向 CDN。用原始 GUID 定位服务器发布的文件，
+// 不把地址作为新的进度键。已是本站相对地址的节目沿用原路径。
+function playbackURL(it) {
+  const source = toLocal(it.e.u);
+  if (pins[it.id]?.on !== 1 || !/^https?:\/\//i.test(it.e.u)) return source;
+  const url = new URL('feeds/api/pinned.mp3', document.baseURI);
+  // iOS 恢复的队列项只有复合 ID 和绝对 URL，GUID 本身也可能含斜杠。
+  const split = it.id.indexOf('/');
+  if (split < 1 || source.startsWith(url.origin + '/')) return source;
+  url.searchParams.set('feed', it.id.slice(0, split));
+  url.searchParams.set('guid', it.id.slice(split + 1));
+  return url.href;
+}
+
 function isFinished(pr) {
   return !!pr && (pr.f === 1 || (pr.d > 0 && pr.p / pr.d >= DONE_RATIO));
 }
@@ -640,7 +654,7 @@ async function refresh(force) {
     writeLS(LS_INDEX, { feeds: next.map((f) => ({ id: f.id, title: f.title })) });
     syncFeedSelect();
 
-    pruneProgress();
+    // 列表可能只含最近几集。即使节目暂时消失也保留断点、完播和撤回记录。
     render();
 
     const stamp = new Date().toTimeString().slice(0, 5);
@@ -661,20 +675,6 @@ async function refresh(force) {
     refreshing = false;
     $('refresh').disabled = false;
   }
-}
-
-// 清理进度表。注意不能"源里没有就删"：完播/取消完播是靠条目时间戳在设备间分胜负的，
-// 本地删掉的条目会被别的设备同步回来，两边来回拉锯。所以只清 90 天以上没人动的陈年数据。
-function pruneProgress() {
-  if (!feeds.some((f) => f.episodes.length)) return;   // feed 还没拉到，别动
-  const alive = new Set();
-  for (const f of feeds) for (const e of f.episodes) alive.add(epId(f.id, e));
-  const cutoff = Date.now() - 90 * 86400000;
-  const keep = {};
-  for (const id in progress) {
-    if (alive.has(id) || (progress[id].u || 0) > cutoff) keep[id] = progress[id];
-  }
-  progress = keep;
 }
 
 /* ================= 列表渲染 ================= */
@@ -1537,7 +1537,7 @@ function reloadAt(pos, hard) {
     audio.removeAttribute('src');
     audio.load();
   }
-  audio.src = toLocal(current.e.u);
+  audio.src = playbackURL(current);
   audio.load();
   audio.playbackRate = settings.speed;
   // hard 就是"已经重试过一轮"的标记：watchdog 再失败一次就直接提示用户，
@@ -1565,7 +1565,8 @@ function requestPlay() {
   // 直接 play() 救不回来。iOS 26 的 PWA 重开后尤其明显，必须在 play() 前
   // 重新走一遍加载（WebKit bug 295518）。
   const coldStart = !playedThisPage && !sourceFresh;
-  const broken = !audio.getAttribute('src') || !!audio.error || needReload;
+  const broken = !audio.getAttribute('src') || !!audio.error || needReload
+    || audio.src !== playbackURL(current);
   // 浏览器在后台回收过媒体元素（例如 GPU 进程重启后自己 load()）时，
   // src 还在、也没报错，但 currentTime 已经回到 0。
   // 前台直接重载定位；后台则保留现有音源不调用 load()，靠 pendingSeek 在 loadedmetadata 定位回去，
@@ -1693,7 +1694,7 @@ function preloadNextEpisode() {
     document.body.appendChild(preloadAudio);
   }
   try {
-    preloadAudio.src = toLocal(next.e.u);
+    preloadAudio.src = playbackURL(next);
     preloadAudio.load();
   } catch (_) {}
 }
@@ -2129,6 +2130,15 @@ audio.addEventListener('error', () => {
   diagEvent('error', { code: audio.error ? audio.error.code : -1, hidden: document.hidden ? 1 : 0 });
   // 只是启动时摆回来的播放器、用户还没点播放：不重试，也别弹错误
   if (!wantPlay) return;
+  if (audio.src.includes('/api/pinned.mp3?')) {
+    const source = audio.src;
+    fetch(source, { method: 'HEAD', cache: 'no-store' }).then((r) => {
+      if (r.status === 503 && audio.src === source && audio.error) {
+        cancelResume();
+        stopPlaybackOnGiveUp('置顶节目等待本地音频，请在订阅管理中查看下载进度');
+      }
+    }).catch(() => {});
+  }
   const why = '音频加载失败（code ' + (audio.error ? audio.error.code : '?') + '）';
   if (document.hidden && backgroundResumeAt != null) {
     clearPlayWatchdog();
@@ -2325,7 +2335,7 @@ function play(it) {
   resetStallState();
   resetPreload();
   pendingSeek = savedPosition(it);
-  audio.src = toLocal(it.e.u);
+  audio.src = playbackURL(it);
   audio.load();
   sourceFresh = true;
   current = it;
@@ -2461,7 +2471,7 @@ if (nativePlayback) {
 
 function nativeEpisode(it) {
   return {
-    id: it.id, url: toLocal(it.e.u), title: it.e.t, artist: it.f.title,
+    id: it.id, url: playbackURL(it), title: it.e.t, artist: it.f.title,
     artwork: thumbUrl(it.e.i) || COVER_FALLBACK, duration: Number(it.e.d) || 0,
     published: Number(it.e.p) || 0, position: savedPosition(it),
   };
@@ -2470,7 +2480,8 @@ function nativeEpisode(it) {
 function playNative(it) {
   const same = current?.id === it.id;
   if (same && wantPlay) return;
-  const resumeLoaded = same && nativeTrackID === it.id;
+  const resumeLoaded = same && nativeTrackID === it.id
+    && nativeState?.episode?.url === playbackURL(it);
   const position = same ? currentPosition() : savedPosition(it);
   current = it;
   pendingSeek = position;
