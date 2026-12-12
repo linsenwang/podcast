@@ -19,7 +19,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
-        warmPodcastRoute()
+        Task { await PodcastRoute.prepare() }
         (window?.rootViewController as? PodcastViewController)?.sendPlayback()
     }
 }
@@ -38,6 +38,51 @@ func warmPodcastRoute() {
     }
     connection.start(queue: .main)
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) { connection.cancel() }
+}
+
+// IP 握手触发路由，域名 HTTPS 请求确认 App 实际使用的入口。多个调用共享检查。
+@MainActor
+enum PodcastRoute {
+    private static var pending: Task<Void, Never>?
+
+    static func prepare() async {
+        if let pending { return await pending.value }
+        guard let server = Bundle.main.object(forInfoDictionaryKey: "PodcastServerURL") as? String,
+              let url = URL(string: server) else { return }
+        let task = Task {
+            for attempt in 0..<3 {
+                warmPodcastRoute()
+                var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData,
+                                         timeoutInterval: 2)
+                request.httpMethod = "HEAD"
+                if let (_, response) = try? await URLSession.shared.data(for: request),
+                   let http = response as? HTTPURLResponse, (200..<400).contains(http.statusCode) { return }
+                if attempt < 2 { try? await Task.sleep(nanoseconds: 400_000_000) }
+            }
+            // 探测失败仍允许真实请求，避免 HEAD 不可用时锁死播放。
+        }
+        pending = task
+        await task.value
+        pending = nil
+    }
+}
+
+final class LocalFont: NSObject, WKURLSchemeHandler {
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url,
+              let file = Bundle.main.url(forResource: "SarasaMonoSC-Regular", withExtension: "woff2"),
+              let data = try? Data(contentsOf: file, options: .mappedIfSafe),
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                  headerFields: ["Content-Type": "font/woff2", "Access-Control-Allow-Origin": "*"]) else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
 @MainActor
@@ -66,6 +111,7 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
 
     override func loadView() {
         let configuration = WKWebViewConfiguration()
+        configuration.setURLSchemeHandler(LocalFont(), forURLScheme: "podcast-font")
         configuration.userContentController.add(self, name: Self.channel)
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = self
@@ -93,11 +139,17 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
         guard let server = Bundle.main.object(forInfoDictionaryKey: "PodcastServerURL") as? String,
               let url = URL(string: server), url.scheme == "https", url.host != nil,
               let html = resource("index", "html"), let script = resource("app", "js"),
-              let css = resource("style", "css") else {
+              var css = resource("style", "css") else {
             webView.loadHTMLString("<meta charset='utf-8'>无法读取播客界面或服务器配置。", baseURL: nil)
             return
         }
         home = url
+        for file in Bundle.main.urls(forResourcesWithExtension: "svg", subdirectory: "icons") ?? [] {
+            guard let data = try? Data(contentsOf: file) else { continue }
+            css = css.replacingOccurrences(of: "url(icons/\(file.lastPathComponent))",
+                with: "url(data:image/svg+xml;base64,\(data.base64EncodedString()))")
+        }
+        css = css.replacingOccurrences(of: "url(\"fonts/", with: "url(\"podcast-font://local/")
         let document = html
             .replacingOccurrences(of: "<link rel=\"stylesheet\" href=\"style.css\">",
                                   with: "<meta http-equiv=\"Content-Security-Policy\" content=\"media-src 'none'\"><style>\(css)</style>")
@@ -139,7 +191,13 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
             playback.sequence = sequence
         }
         switch command.action {
-        case "warmRoute": warmPodcastRoute()
+        case "warmRoute":
+            let generation = pageGeneration
+            Task {
+                await PodcastRoute.prepare()
+                guard generation == pageGeneration else { return }
+                webView.evaluateJavaScript("window.podcastRouteReady?.()", completionHandler: nil)
+            }
         case "ready":
             pageReady = true
             sendPlayback()

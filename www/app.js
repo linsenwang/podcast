@@ -567,8 +567,8 @@ async function loadBundle(force, signal) {
       const transient = request.signal.aborted || err instanceof TypeError ||
         err.name === 'NetworkError' || [502, 503, 504].includes(err.status);
       if (!transient || attempt >= 2) throw err;
-      nativePlayback?.postMessage({ action: 'warmRoute' });
       setStatus('正在重新连接播客服务器…');
+      await waitForPodcastRoute();
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
@@ -3079,6 +3079,27 @@ function restorePlayer() {
 }
 
 /* ================= 启动 ================= */
+let routeCheck;
+function waitForPodcastRoute() {
+  if (!nativePlayback || routeCheck) return routeCheck;
+  routeCheck = new Promise(resolve => {
+    const message = '正在连接播客服务器…';
+    const notice = setTimeout(() => setStatus(message), 800);
+    const timeout = setTimeout(finish, 7500);
+    function finish() {
+      clearTimeout(notice);
+      clearTimeout(timeout);
+      if ($('status').textContent === message) setStatus('');
+      delete window.podcastRouteReady;
+      routeCheck = null;
+      resolve();
+    }
+    window.podcastRouteReady = finish;
+    nativePlayback.postMessage({ action: 'warmRoute' });
+  });
+  return routeCheck;
+}
+
 async function boot() {
   applySpeedPresetRev();   // 预设表改版要赶在第一次渲染/同步之前
   applyTheme();
@@ -3113,6 +3134,7 @@ async function boot() {
     }), delay(SYNC_BOOT_WAIT_MS)]);
   }
 
+  await waitForPodcastRoute();
   // 同步优先，但启动只等一小会儿：拿到最新进度就够，慢的部分转到后台。
   await Promise.race([syncPull(), delay(SYNC_BOOT_WAIT_MS)]);
   await refresh(false);

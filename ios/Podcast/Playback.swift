@@ -394,7 +394,9 @@ final class Playback {
             let at = position
             detachItem()
             seekTarget = at > 0 ? at : nil
-            attachItem(episode.url)
+            connectAndPlay(episode.url)
+            changed()
+            return
         }
         if seekTarget != nil { applySeek() }
         else { player.playImmediately(atRate: speed) }
@@ -406,7 +408,7 @@ final class Playback {
         wantsPlayback = false
         resumeAfterInterruption = false
         player.pause()
-        if player.currentItem?.status == .unknown {
+        if player.currentItem == nil || player.currentItem?.status == .unknown {
             seekTarget = position
             detachItem()
         }
@@ -443,13 +445,19 @@ final class Playback {
         detachItem()
         seekTarget = at
         loadRetries += 1
-        warmPodcastRoute()
-        let wait = UInt64(loadRetries) * 1_000_000_000
+        guard let episode else { return }
+        connectAndPlay(episode.url)
+    }
+
+    private func connectAndPlay(_ url: URL) {
+        let delay = UInt64(loadRetries) * 500_000_000
         loadTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: wait)
-            guard !Task.isCancelled, let self, self.wantsPlayback, let episode = self.episode else { return }
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard !Task.isCancelled else { return }
+            if url.host == "powerlinux.taild6a905.ts.net" { await PodcastRoute.prepare() }
+            guard !Task.isCancelled, let self, self.wantsPlayback else { return }
             if self.seekTarget == 0 { self.seekTarget = nil }
-            self.attachItem(episode.url)
+            self.attachItem(url)
             if self.seekTarget == nil { self.player.playImmediately(atRate: self.speed) }
         }
     }
@@ -458,7 +466,7 @@ final class Playback {
         let item = AVPlayerItem(url: url)
         item.audioTimePitchAlgorithm = .timeDomain
         player.replaceCurrentItem(with: item)
-        let timeout: UInt64 = loadRetries == 0 ? 8 : 20
+        let timeout: UInt64 = loadRetries == 0 ? 6 : 10
         loadTask = Task { [weak self, weak item] in
             try? await Task.sleep(nanoseconds: timeout * 1_000_000_000)
             guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
