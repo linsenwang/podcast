@@ -3,7 +3,7 @@
 
 // 图标被 SW 缓存优先接管了（见下面 cacheFirst），所以换图标必须提版本号，
 // 否则已经装过 PWA 的客户端会一直用缓存里那套旧图。
-const VERSION = 'podcast-v16';
+const VERSION = 'podcast-v17';
 const SYNC_PATH = new URL('sync/', self.registration.scope).pathname;
 const ICONS_PATH = new URL('icons/', self.registration.scope).pathname;
 const FONTS_PATH = new URL('fonts/', self.registration.scope).pathname;
@@ -16,6 +16,9 @@ const SHELL = [
   './index.html',
   './app.js',
   './style.css',
+  './manage.css',
+  './manage.js',
+  './manage.html',
   './manifest.webmanifest',
   './silence.mp3',
   './icons/icon-192.png',
@@ -119,7 +122,7 @@ self.addEventListener('fetch', (e) => {
 
   // 同步接口完全不碰：一是不能进缓存（否则可能拿到旧进度），
   // 二是不必让 SW 挡在中间转一手 —— 它只是即时的一来一回读写。
-  if (url.pathname.startsWith(SYNC_PATH)) return;
+  if (url.pathname.startsWith(SYNC_PATH) || url.pathname.endsWith('/feeds/api/dashboard')) return;
 
   // 封面缩略图也不拦：服务端已经给了 immutable 的长缓存，交给浏览器 HTTP 缓存
   // 就行，不必再往 SW 缓存里塞几百张小图

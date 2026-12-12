@@ -2757,6 +2757,34 @@ function applyTheme() {
 
 /* ================= 交互绑定 ================= */
 $('refresh').addEventListener('click', () => refresh(true));
+
+// 在当前页面覆盖管理面板，保持音频元素、播放进度和列表滚动位置。
+$('manage')?.addEventListener('click', async () => {
+  const trigger = $('manage');
+  trigger.disabled = true;
+  const panel = document.createElement('dialog');
+  panel.id = 'management';
+  panel.setAttribute('aria-label', '订阅管理');
+  try {
+    const { mount } = await import('./manage.js');
+    const host = document.createElement('div');
+    panel.append(host);
+    document.body.append(panel);
+    panel.showModal();
+    const dispose = mount(host, () => panel.close(), settings.feed);
+    panel.addEventListener('close', () => {
+      const changed = dispose();
+      panel.remove();
+      trigger.disabled = false;
+      trigger.focus({ preventScroll: true });
+      if (changed) refresh(true);
+    }, { once: true });
+  } catch (err) {
+    panel.remove();
+    trigger.disabled = false;
+    setStatus('无法打开订阅管理，请检查网络后重试');
+  }
+});
 const pinToggle = $('pinToggle');
 if (pinToggle) pinToggle.addEventListener('click', () => {
   settings.pinnedCollapsed = !settings.pinnedCollapsed;

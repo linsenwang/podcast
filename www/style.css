@@ -776,3 +776,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* @media (min-width: 720px) {
   body { max-width: 760px; margin: 0 auto; }
 } */
+
+#management {
+  position:fixed; inset:0; margin:0; padding:0; border:none;
+  width:100%; height:100%; max-width:none; max-height:none;
+  background:var(--bg); overflow:auto; overscroll-behavior:contain;
+}
+html:has(#management[open]), body:has(#management[open]) { overflow:hidden; }
+@media(max-width:375px) { .toolbar { column-gap:5px; } }
+#manage { width:auto; gap:4px; font-size:13px; white-space:nowrap; }
+@media(max-width:359px) { #manage span { display:none; } }
