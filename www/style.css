@@ -783,6 +783,3 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background:var(--bg); overflow:auto; overscroll-behavior:contain;
 }
 html:has(#management[open]), body:has(#management[open]) { overflow:hidden; }
-@media(max-width:375px) { .toolbar { column-gap:5px; } }
-#manage { width:auto; gap:4px; font-size:13px; white-space:nowrap; }
-@media(max-width:359px) { #manage span { display:none; } }

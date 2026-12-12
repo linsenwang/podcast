@@ -2760,6 +2760,7 @@ $('refresh').addEventListener('click', () => refresh(true));
 
 // 在当前页面覆盖管理面板，保持音频元素、播放进度和列表滚动位置。
 $('manage')?.addEventListener('click', async () => {
+  closeFilterMenu();
   const trigger = $('manage');
   trigger.disabled = true;
   const panel = document.createElement('dialog');
@@ -2776,12 +2777,13 @@ $('manage')?.addEventListener('click', async () => {
       const changed = dispose();
       panel.remove();
       trigger.disabled = false;
-      trigger.focus({ preventScroll: true });
+      $('filterBtn').focus({ preventScroll: true });
       if (changed) refresh(true);
     }, { once: true });
   } catch (err) {
     panel.remove();
     trigger.disabled = false;
+    $('filterBtn').focus({ preventScroll: true });
     setStatus('无法打开订阅管理，请检查网络后重试');
   }
 });

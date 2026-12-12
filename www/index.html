@@ -61,7 +61,7 @@
     </div>
     <button id="pinToggle" class="icon-btn" type="button" title="置顶" aria-label="置顶" aria-expanded="false" hidden><span class="ico ico-pin-outline"></span></button>
     <div class="filter-wrap">
-      <button id="filterBtn" class="icon-btn filter-btn" type="button" title="筛选" aria-label="筛选" aria-controls="filterMenu" aria-expanded="false"><span class="ico ico-filter"></span></button>
+      <button id="filterBtn" class="icon-btn filter-btn" type="button" title="筛选与设置" aria-label="筛选与设置" aria-controls="filterMenu" aria-expanded="false"><span class="ico ico-filter"></span></button>
       <div id="filterMenu" class="menu filter-menu" hidden>
         <div class="filter-group" role="group" aria-labelledby="listSettingsLabel">
           <div id="listSettingsLabel" class="filter-group-label">列表</div>
@@ -81,11 +81,14 @@
             <span>同时播放</span><span class="filter-switch" aria-hidden="true"></span>
           </button>
         </div>
+        <div class="filter-group">
+          <button id="manage" class="menu-item" type="button" aria-haspopup="dialog">
+            <span>订阅管理</span>
+            <svg class="filter-value" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+          </button>
+        </div>
       </div>
     </div>
-    <button id="manage" class="icon-btn" type="button" title="订阅管理与抓取" aria-label="订阅管理" aria-haspopup="dialog">
-      <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="4"/><path d="M7.5 16v-4m4.5 4V7m4.5 9v-6"/></svg><span>管理</span>
-    </button>
     <button id="refresh" class="icon-btn" title="刷新节目列表" aria-label="刷新"><span class="ico ico-refresh"></span></button>
 
     <!-- 状态行是工具栏的第二行：出现时工具栏上下的留白会收小一点，收起后恢复 -->
