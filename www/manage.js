@@ -18,19 +18,29 @@ const time=s=>!s||s.startsWith('0001')?'—':new Date(s).toLocaleTimeString('zh-
 const colors={checked:'green',unavailable:'orange',download:'blue',normalize:'violet',waiting:'violet',failed:'orange',done:'green'};
 const names={checked:'已检查',unavailable:'抓取失败',download:'下载中',normalize:'均匀化中',waiting:'待均匀化',queued:'待下载',failed:'失败',done:'已完成'};
 const platform={rss:'RSS',youtube:'YouTube',bilibili:'哔哩哔哩'};
+// 来源图标使用本地 SVG，避免管理页请求第三方资源。
+const sourceIcons={
+  rss:'<circle cx="5" cy="19" r="2.3"/><path fill="none" stroke="currentColor" stroke-width="3" d="M3 11a10 10 0 0 1 10 10M3 4a17 17 0 0 1 17 17"/>',
+  bilibili:'<path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="m7 3 3 3m7-3-3 3M8 12v3m8-3v3"/><rect x="2" y="6.5" width="20" height="14" rx="4" fill="none" stroke="currentColor" stroke-width="2.6"/>',
+  youtube:'<path fill-rule="evenodd" d="M12 4C2 4 1 4.6 1 12s1 8 11 8 11-.6 11-8S22 4 12 4ZM10 8.5v7l6-3.5z"/>'
+};
+function sourceIcon(provider){
+  if(!Object.hasOwn(sourceIcons,provider))return icon('radio');
+  return `<svg class="${provider}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${sourceIcons[provider]}</svg>`;
+}
 const api=new URL('feeds/api/dashboard',document.baseURI);
 
 export function mount(host,close,current=''){
   const root=host.attachShadow({mode:'open'});
   const $=s=>root.querySelector('#'+s);
-  const theme=document.documentElement.dataset.theme;
-  host.toggleAttribute('dark',theme?theme==='dark':matchMedia('(prefers-color-scheme:dark)').matches);
   root.innerHTML=`<link rel="stylesheet" href="./manage.css">
-  <header><div class="wrap flex"><div class="row"><span class="logo">${icon('radio')}</span><b>Podcast</b><span id="connection">连接中</span></div>
-  <button id="back">${icon('back')}返回播放</button></div></header>
+  <header><div class="wrap flex">
+    <button id="back" aria-label="返回播放">${icon('back')}<span class="wide">返回播放</span></button>
+    <h1>订阅管理</h1><span id="connection">连接中</span>
+    <button id="all" disabled>${icon('sync')}抓取全部</button>
+  </div></header>
   <div class="wrap"><main>
-  <div class="flex"><div><h1>订阅管理</h1><p class="muted" id="stamp">正在读取任务</p></div>
-  <button class="primary" id="all" disabled>${icon('sync')}抓取全部</button></div>
+  <p class="muted" id="stamp">正在读取任务</p>
   <p id="problem" role="alert" hidden></p>
   <div class="cards" id="cards"></div>
   <div class="grid">
@@ -44,7 +54,7 @@ export function mount(host,close,current=''){
   <div id="rows"></div></section>
   </main></div>
   <div id="notice" role="status" hidden></div>
-  <dialog id="confirm"><h2 id="prompt"></h2><p id="detail"></p><div class="actions"><button id="cancel">取消</button><button class="primary" id="yes">确认</button></div></dialog>`;
+  <dialog id="confirm"><h2 id="prompt"></h2><p id="detail"></p><div class="actions"><button id="cancel">取消</button><button id="yes">确认</button></div></dialog>`;
   let data,channels,tab='active',timer,flash,dead=false,sending=false,sequence=0,changed=false;
   function notify(text){
     clearTimeout(flash);$('notice').textContent=text;$('notice').hidden=false;
@@ -57,7 +67,7 @@ export function mount(host,close,current=''){
     $(id).innerHTML=html;
   }
   const state=id=>data.State[id];
-  const button=(id,label,action='refresh',disabled=false)=>`<button class="link" data-action="${action}" data-id="${esc(id)}" ${disabled?'disabled':''}>${label}</button>`;
+  const button=(id,label,action='refresh',disabled=false)=>`<button data-action="${action}" data-id="${esc(id)}" ${disabled?'disabled':''}>${label}</button>`;
   function render(){
     const list=data.Channels;
     channels=new Map(list.map(c=>[c.ID,c]));
@@ -67,37 +77,37 @@ export function mount(host,close,current=''){
     const jobs=tasks.filter(t=>!active.includes(t));
     const failed=list.filter(c=>c.Failed);
     const working=list.filter(c=>state(c.ID).Busy);
-    $('stamp').textContent=`${time(data.Now)} 更新 · 每 5 秒自动刷新`;
+    $('stamp').textContent=`${time(data.Now)} 更新，每 5 秒自动刷新`;
     $('all').disabled=sending||!enabled;
     $('pause').disabled=sending;
     const act=data.Paused?'resume':'pause';
     update('pause',icon(act)+(data.Paused?'恢复':'暂停')+'历史补下载');
     const cards=[
-      ['feed','blue','已启用订阅',enabled,`共 ${list.length} 个订阅源`],
-      ['download','green','本地节目',num(sum('Ready')),size(sum('Size'))+' 音频'],
-      ['radio','violet','正在处理',active.length,`下载 ${active.filter(t=>t.Stage==='download').length} · 均匀化 ${active.filter(t=>t.Stage==='normalize').length}`],
-      ['clock','orange','待处理',num(sum('Pending')),`另有 ${sum('Failed')} 集失败`]
+      ['feed','已启用订阅',enabled,`共 ${list.length} 个订阅源`],
+      ['download','本地节目',num(sum('Ready')),size(sum('Size'))+' 音频'],
+      ['radio','正在处理',active.length,`下载 ${active.filter(t=>t.Stage==='download').length}　均匀化 ${active.filter(t=>t.Stage==='normalize').length}`],
+      ['clock','待处理',num(sum('Pending')),`另有 ${sum('Failed')} 集失败`]
     ];
-    update('cards',cards.map(([i,color,label,n,sub])=>`<div class="stat"><div class="tile" style="--tone:var(--${color})">${icon(i)}</div><span class="muted">${label}</span><strong>${n}</strong><small>${sub}</small></div>`).join(''));
+    update('cards',cards.map(([i,label,n,sub])=>`<div class="stat"><span class="muted">${icon(i)}${label}</span><strong>${n}</strong><small>${sub}</small></div>`).join(''));
     const total=data.Capacity,free=data.Free,used=total-free,audio=sum('Size');
     const percent=total?100*used/total:0;
     const legend=(color,key,n)=>`<div class="flex legend"><span><i class="dot" style="color:var(--${color})"></i>${key}</span><b>${size(n)}</b></div>`;
     update('disk',total?`<div class="ring" style="background:conic-gradient(var(--blue) ${100*audio/total}%,var(--violet) 0 ${percent}%,var(--line) 0)"><div><b>${percent.toFixed(1)}%</b><small>已使用</small></div></div><div class="grow">${legend('blue','节目音频',audio)}${legend('violet','其他占用',Math.max(0,used-audio))}${legend('muted','可用空间',free)}</div>`:'暂时无法读取磁盘容量');
     const groups={active,queued:jobs,failed,recent:data.Recent||[]};
-    update('tabs',Object.entries({active:'进行中',queued:'排队',failed:'失败源',recent:'最近'}).map(([k,label])=>`<button class="${tab===k?'selected':''}" data-tab="${k}">${label} ${groups[k].length}</button>`).join(''));
+    update('tabs',Object.entries({active:'进行中',queued:'排队',failed:'失败源',recent:'最近'}).map(([k,label])=>`<button aria-pressed="${tab===k}" data-tab="${k}">${label} ${groups[k].length}</button>`).join(''));
     const job=t=>{
       const c=channels.get(t.Feed),s=t.Stage;
       const seconds=Math.max(0,Math.floor((Date.parse(data.Now)-Date.parse(t.Since))/1000));
       const age=seconds>=60?Math.floor(seconds/60)+' 分钟':seconds+' 秒';
       const pct=t.Total>0?Math.min(100,100*t.Bytes/t.Total):null;
-      const detail=tab==='recent'?time(t.Since):age+(t.Bytes?' · '+size(t.Bytes):'');
+      const detail=tab==='recent'?time(t.Since):age+(t.Bytes?'　'+size(t.Bytes):'');
       return `<div class="line" style="--tone:var(--${colors[s]||'muted'})">
       <span class="mark">${icon(({checked:'done',unavailable:'failed',queued:'clock',waiting:'clock',normalize:'radio'})[s]||s)}</span>
-      <div class="grow"><span class="name" title="${esc(t.Title)}">${esc(t.Title)}</span><span class="sub name">${esc(c?.Title||t.Feed)} · ${detail}</span>
+      <div class="grow"><span class="name" title="${esc(t.Title)}">${esc(t.Title)}</span><span class="sub name">${esc(c?.Title||t.Feed)}　${detail}</span>
       ${pct===null?'':`<div class="track"><i style="width:${pct}%"></i></div>`}</div>
       <span class="tag">${names[s]}${pct===null?'':' '+Math.floor(pct)+'%'}</span></div>`;
     };
-    const failure=c=>`<div class="line"><div class="grow"><b>${esc(c.Title)} · ${c.Failed} 集</b>${c.Errors.map(e=>`<span class="sub name" title="${esc(e)}">${esc(e)}</span>`).join('')}</div>${button(c.ID,state(c.ID).Busy?'处理中':'重试','retry',!state(c.ID).Enabled||state(c.ID).Busy)}</div>`;
+    const failure=c=>`<div class="line"><div class="grow"><b>${esc(c.Title)}（${c.Failed} 集失败）</b>${c.Errors.map(e=>`<span class="sub name" title="${esc(e)}">${esc(e)}</span>`).join('')}</div>${button(c.ID,state(c.ID).Busy?'处理中':'重试','retry',!state(c.ID).Enabled||state(c.ID).Busy)}</div>`;
     const hint={active:working.length?`${working.length} 个订阅源正在排队或检查更新`:'当前没有下载或均匀化任务',queued:'暂无排队任务',failed:'暂无失败节目',recent:'服务启动后暂无完成记录'};
     update('jobs',groups[tab].map(tab==='failed'?failure:job).join('')||`<div class="empty">${icon('done')}${hint[tab]}</div>`);
     renderRows();
@@ -109,12 +119,12 @@ export function mount(host,close,current=''){
     list.sort((a,b)=>Number(b.ID===current)-Number(a.ID===current)||b.Pending-a.Pending);
     $('matches').textContent=list.length;
     const html=list.map(c=>{
-      const s=state(c.ID),color=({rss:'orange',youtube:'violet'})[c.Provider]||'blue';
+      const s=state(c.ID),selected=current===c.ID;
       const busy=s.Busy,disabled=!s.Enabled;
       const status=disabled?'已停用':busy?'抓取中':'抓取';
       const rate=c.Total?100*c.Ready/c.Total:0;
-      return `<div class="line"><span style="--tone:var(--${color})" class="mark">${icon(c.Provider==='rss'?'feed':'radio')}</span>
-      <div class="grow"><span class="name">${esc(c.Title)}</span><span class="sub name">${esc(platform[c.Provider]||c.Provider)} · ${esc(c.ID)}${current===c.ID?' · 当前':''}${c.Failed?` · ${c.Failed} 失败`:''}</span><span class="sub narrow">本地 ${c.Ready} · 待处理 ${c.Pending}</span></div>
+      return `<div class="line${selected?' current':''}"><span class="mark">${sourceIcon(c.Provider)}</span>
+      <div class="grow"><span class="name">${esc(c.Title)}</span><span class="sub name">${esc(platform[c.Provider]||c.Provider)}　${esc(c.ID)}${selected?'　当前':''}${c.Failed?`　${c.Failed} 失败`:''}</span><span class="sub narrow">本地 ${c.Ready}　待处理 ${c.Pending}</span></div>
       <div class="count">${c.Ready} / ${c.Total} 集<div class="track" style="margin-top:6px"><i style="width:${rate}%"></i></div></div>
       <div class="when"><small>下次计划</small><br>${time(s.Next)}</div>
       ${button(c.ID,status,'refresh',busy||disabled)}</div>`;

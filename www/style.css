@@ -796,3 +796,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   background:var(--bg); overflow:auto; overscroll-behavior:contain;
 }
 html:has(#management[open]), body:has(#management[open]) { overflow:hidden; }
+
+/* 订阅管理的独立页面和播放器内弹窗共用主题，原生表单也跟随配色。 */
+#dashboard, #management { color-scheme: dark; }
+:root[data-theme="light"] :is(#dashboard, #management) { color-scheme: light; }
