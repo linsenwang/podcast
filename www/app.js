@@ -532,10 +532,39 @@ async function pool(items, limit, fn) {
 // 用户主动刷新用 no-store 确保回源；启动/自动刷新用 no-cache + ETag，
 // 没有新单集时只收一个 304，在 Tailscale 网络差的时候又快一截。
 async function loadBundle(force, signal) {
-  const url = API_URL + (force ? '?refresh=1' : '');
-  const res = await fetch(url, { cache: force ? 'no-store' : 'no-cache', signal });
-  if (res.status === 304) return null;   // 理论上 fetch 会直接用本地缓存，兜个底
-  if (!res.ok) throw new Error('HTTP ' + res.status);
+  // 仅限制等响应头的时间。收到响应后，大包下载仍可用完剩余的总预算。
+  // 手动强刷可能需要服务器重新抓取 RSS，不能用短超时或重复触发回源。
+  for (let attempt = 0; ; attempt++) {
+    if (signal.aborted) throw new DOMException('取消刷新', 'AbortError');
+    const request = new AbortController();
+    const cancel = () => request.abort();
+    signal.addEventListener('abort', cancel);
+    const timer = !force && attempt < 2 ? setTimeout(cancel, attempt ? 9000 : 4000) : null;
+    try {
+      const res = await fetch(API_URL + (force ? '?refresh=1' : ''), {
+        cache: force ? 'no-store' : 'no-cache', signal: request.signal,
+      });
+      clearTimeout(timer);
+      if (res.status === 304) return null;
+      if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
+      return await parseBundle(res);
+    } catch (err) {
+      if (signal.aborted) throw new DOMException('取消刷新', 'AbortError');
+      const transient = request.signal.aborted || err instanceof TypeError ||
+        err.name === 'NetworkError' || [502, 503, 504].includes(err.status);
+      if (!transient || attempt >= 2) throw err;
+      nativePlayback?.postMessage({ action: 'warmRoute' });
+      setStatus('正在重新连接播客服务器…');
+    } finally {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', cancel);
+    }
+    await delay(500 * (attempt + 1));
+    force = false;
+  }
+}
+
+async function parseBundle(res) {
   const data = await res.json();
   if (!data || !Array.isArray(data.feeds)) throw new Error('订阅包格式不对');
   return data;
@@ -543,6 +572,11 @@ async function loadBundle(force, signal) {
 
 // 播放优先：刷新整包只有一次请求，正在下载时直接撤掉，把连接让给音频。
 let refreshCtrl = null;
+let refreshFailed = false;
+
+function recoverFeeds() {
+  if (refreshFailed && !refreshing && !document.hidden) refresh(false);
+}
 function holdFeedsForPlayback() {
   if (!refreshCtrl) return;
   try { refreshCtrl.abort(); } catch (_) {}
@@ -559,6 +593,7 @@ function countNew(oldEps, newEps) {
 async function refresh(force) {
   if (refreshing) return;
   refreshing = true;
+  refreshFailed = false;
   $('refresh').disabled = true;
   const ctrl = new AbortController();
   refreshCtrl = ctrl;
@@ -571,7 +606,8 @@ async function refresh(force) {
   try {
     setStatus(force ? '更新订阅…' : '读取订阅…');
     const bundle = await loadBundle(force, ctrl.signal);
-    if (!bundle) return;   // 304：本地数据已经是最新的
+    if (syncBroken) syncPull();
+    if (!bundle) { setStatus('订阅已是最新'); return; }
 
     const cached = new Map(feeds.map((f) => [f.id, f]));
     const at = Date.now();
@@ -612,6 +648,7 @@ async function refresh(force) {
     else if (fresh) setStatus(stamp + ' 已更新，' + fresh + ' 个新单集');
     else setStatus(stamp + ' 已更新');
   } catch (err) {
+    refreshFailed = timedOut || !ctrl.signal.aborted;
     if (err && err.name === 'AbortError') {
       // 让位给播放，或者超过 REFRESH_TIMEOUT_MS：旧数据不动，下次再补
       setStatus(timedOut ? '更新超时，稍后再试' : '更新已暂停，优先播放');
@@ -2856,6 +2893,7 @@ function handleForeground(awayMs, fromPersisted, returnedFromHide) {
   if (!fromPersisted && !returnedFromHide && awayMs === 0 && now - lastForegroundAt < 400) return;
   lastForegroundAt = now;
   onForeground(awayMs);
+  recoverFeeds();
   if (returnedFromHide || fromPersisted || awayMs > 0) {
     schedulePush(1500);   // 把后台期间记下的诊断事件一起带上去
     if (Date.now() - lastPull > PULL_EVERY) syncPull();
@@ -2925,6 +2963,7 @@ window.addEventListener('pagehide', () => {
   saveProgress(true);
 });
 window.addEventListener('online', () => {
+  recoverFeeds();
   if (nativePlayback) return;
   if (!current || !wantPlay) return;
   if (!audio.error && !needReload && !stallTimer && (!audio.paused && isMediaAlive())) return;
@@ -3058,7 +3097,7 @@ async function boot() {
 
   // 同步优先，但启动只等一小会儿：拿到最新进度就够，慢的部分转到后台。
   await Promise.race([syncPull(), delay(SYNC_BOOT_WAIT_MS)]);
-  await refresh(!hasCache);
+  await refresh(false);
   syncFeedSelect();
   restorePlayer();          // 首次启动此时才拿到 feed 数据，再试一次
 

@@ -1,5 +1,6 @@
 import UIKit
 import WebKit
+import Network
 
 @main
 final class AppDelegate: UIResponder, UIApplicationDelegate {
@@ -18,8 +19,25 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
+        warmPodcastRoute()
         (window?.rootViewController as? PodcastViewController)?.sendPlayback()
     }
+}
+
+// 先触发 Shadowrocket 的 IP 路由，不依赖 MagicDNS。只握手，不发送应用数据。
+// 地址对应 nginx.conf 的 Tailscale IP，实际请求仍使用原域名和 HTTPS。
+func warmPodcastRoute() {
+    guard let server = Bundle.main.object(forInfoDictionaryKey: "PodcastServerURL") as? String,
+          URL(string: server)?.host == "powerlinux.taild6a905.ts.net" else { return }
+    let connection = NWConnection(host: "100.97.117.78", port: 10000, using: .tcp)
+    connection.stateUpdateHandler = { [weak connection] state in
+        switch state {
+        case .ready, .failed: connection?.cancel()
+        default: break
+        }
+    }
+    connection.start(queue: .main)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { connection.cancel() }
 }
 
 @MainActor
@@ -119,6 +137,7 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
             playback.sequence = sequence
         }
         switch command.action {
+        case "warmRoute": warmPodcastRoute()
         case "ready":
             pageReady = true
             sendPlayback()

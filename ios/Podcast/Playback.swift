@@ -172,7 +172,11 @@ final class Playback {
     private var resumeAfterInterruption = false
     private var rewindOnPlay = false
     private var published = false
-    private var wantsPlayback = false
+    private var loadTask: Task<Void, Never>?
+    private var loadRetries = 0
+    private var wantsPlayback = false {
+        didSet { if !wantsPlayback { loadTask?.cancel() } }
+    }
     private var speed: Float = 2
     private var volume: Float = 1
     private var mixesWithMusic: Bool
@@ -384,6 +388,7 @@ final class Playback {
         }
         interrupted = false
         resumeAfterInterruption = false
+        loadRetries = 0
         wantsPlayback = true
         if player.currentItem == nil || player.currentItem?.status == .failed {
             let at = position
@@ -401,6 +406,10 @@ final class Playback {
         wantsPlayback = false
         resumeAfterInterruption = false
         player.pause()
+        if player.currentItem?.status == .unknown {
+            seekTarget = position
+            detachItem()
+        }
         checkpoint()
         changed()
     }
@@ -424,10 +433,38 @@ final class Playback {
         }
     }
 
+    // 只处理启动阶段。暂停、切集或中断时取消等待，避免旧任务重新播放。
+    private func retryLoad() {
+        guard wantsPlayback, loadRetries < 2 else {
+            fail("音频加载失败，点播放重试")
+            return
+        }
+        let at = position
+        detachItem()
+        seekTarget = at
+        loadRetries += 1
+        warmPodcastRoute()
+        let wait = UInt64(loadRetries) * 1_000_000_000
+        loadTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: wait)
+            guard !Task.isCancelled, let self, self.wantsPlayback, let episode = self.episode else { return }
+            if self.seekTarget == 0 { self.seekTarget = nil }
+            self.attachItem(episode.url)
+            if self.seekTarget == nil { self.player.playImmediately(atRate: self.speed) }
+        }
+    }
+
     private func attachItem(_ url: URL) {
         let item = AVPlayerItem(url: url)
         item.audioTimePitchAlgorithm = .timeDomain
         player.replaceCurrentItem(with: item)
+        let timeout: UInt64 = loadRetries == 0 ? 8 : 20
+        loadTask = Task { [weak self, weak item] in
+            try? await Task.sleep(nanoseconds: timeout * 1_000_000_000)
+            guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
+                  self.wantsPlayback, item.status == .unknown else { return }
+            self.retryLoad()
+        }
         audioMixTask = Task { [weak self, weak item] in
             guard let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
                   !Task.isCancelled, let self, self.player.currentItem === item else { return }
@@ -442,10 +479,11 @@ final class Playback {
                 guard let self, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
+                    self.loadTask?.cancel()
                     self.applySeek()
                     self.changed()
                 case .failed:
-                    self.fail("音频加载失败，点播放重试")
+                    self.retryLoad()
                 default: break
                 }
             }
@@ -474,6 +512,7 @@ final class Playback {
     }
 
     private func detachItem() {
+        loadTask?.cancel()
         seekRevision += 1
         audioMixTask?.cancel()
         audioMixTask = nil
