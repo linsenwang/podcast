@@ -261,11 +261,15 @@ def parse_feed(data, fid, kind):
     return out
 
 
-def fetch_source(src):
+def fetch_source(src, previous):
     """在线程池里跑：成功写 episodes，失败只记 err，由 refresh 决定是否用旧数据。"""
     try:
         data = http_get(_source_url(src))
-        src['episodes'] = parse_feed(data, src['id'], src['kind'])
+        digest = hashlib.sha256(data).digest()
+        cached = previous.get((src['id'], src['kind']))
+        src['episodes'] = (cached[1] if cached and cached[0] == digest else
+                           parse_feed(data, src['id'], src['kind']))
+        src['digest'] = digest
         src['err'] = ''
     except Exception as exc:
         src['episodes'] = None
@@ -276,7 +280,9 @@ def fetch_source(src):
 
 class Store:
     def __init__(self):
-        self.lock = threading.Lock()     # 刷新串行化；同时只有一个线程回源
+        self.ready = threading.Condition()
+        self.refreshing = False
+        self.parsed = {}
         self.payload = None              # 未压缩 JSON
         self.gz = None
         self.etag = '"0"'
@@ -307,14 +313,31 @@ class Store:
             LOG.warning('磁盘缓存不可用（%s），等首次回源: %s', CACHE_FILE, exc)
 
     def ensure(self, force):
-        """返回 (payload, gz, etag) 或 None。调用方拿到的是一致的一组快照。"""
-        with self.lock:
-            fresh = self.payload is not None and time.time() * 1000 - self.at < TTL * 1000
-            if force or not fresh:
-                self._refresh()
-            if self.payload is None:
-                return None
-            return self.payload, self.gz, self.etag
+        # 并发刷新共享一次回源。超过两轮 TTL 的缓存先等待刷新，避免低频访问总看到旧列表。
+        with self.ready:
+            age = (time.time() * 1000 - self.at) / 1000
+            stale_ok = self.payload is not None and not force and age < 2 * TTL
+            if stale_ok and age < TTL:
+                return self.payload, self.gz, self.etag
+            if self.refreshing:
+                if not stale_ok:
+                    self.ready.wait_for(lambda: not self.refreshing)
+            else:
+                self.refreshing = True
+                threading.Thread(target=self._run_refresh, daemon=True).start()
+                if not stale_ok:
+                    self.ready.wait_for(lambda: not self.refreshing)
+            return None if self.payload is None else (self.payload, self.gz, self.etag)
+
+    def _run_refresh(self):
+        try:
+            self._refresh()
+        except Exception:
+            LOG.exception('刷新异常，保留旧列表')
+        finally:
+            with self.ready:
+                self.refreshing = False
+                self.ready.notify_all()
 
     def _refresh(self):
         try:
@@ -325,7 +348,9 @@ class Store:
             return
 
         with ThreadPoolExecutor(max_workers=FETCH_POOL) as pool:
-            list(pool.map(fetch_source, sources))
+            list(pool.map(lambda s: fetch_source(s, self.parsed), sources))
+        self.parsed = {(s['id'], s['kind']): (s['digest'], s['episodes'])
+                       for s in sources if 'digest' in s}
 
         feeds = []
         good = {}
@@ -357,11 +382,15 @@ class Store:
             {'v': 1, 'feeds': feeds},
             ensure_ascii=False, separators=(',', ':'),
         ).encode('utf-8')
-        self.payload = payload
-        self.gz = gzip.compress(payload, 5)
-        self.etag = '"%s"' % hashlib.sha1(payload).hexdigest()
-        self.at = at
-        self._save_disk(payload)
+        if payload != self.payload:
+            compressed = gzip.compress(payload, 5)
+            etag = '"%s"' % hashlib.sha1(payload).hexdigest()
+            with self.ready:
+                self.payload, self.gz, self.etag, self.at = payload, compressed, etag, at
+            self._save_disk(payload)
+        else:
+            with self.ready:
+                self.at = at
         LOG.info('刷新完成：%d 个源 / %d 集 / %d 字节（gzip %d），失败 %d',
                  len(feeds), total, len(payload), len(self.gz), failed)
 
