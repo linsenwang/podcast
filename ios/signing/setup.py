@@ -2,6 +2,7 @@
 """Configure the macOS user agent for a development build already on an iPhone."""
 
 import argparse
+import uuid
 from pathlib import Path
 import json
 import os
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 
-from renew import DEFAULT_XCODE, expiry, installed_app, profile, run, validate
+from renew import verify_bundle, DEFAULT_XCODE, expiry, installed_app, profile, run, validate
 
 REPO = Path(__file__).resolve().parents[2]
 BASE = Path.home() / "Library/Application Support/PodcastSigning"
@@ -46,6 +47,11 @@ def setup(args):
                       capture_output=True)
         run("/usr/bin/tar", "-x", "-C", str(snapshot), input=archive.stdout)
 
+        bundle_archive = "build-" + uuid.uuid4().hex
+        packaged = work / bundle_archive / app.name
+        shutil.copytree(app, packaged)
+        valid_until = verify_bundle(packaged, config)
+        packaged.parent.rename(BASE / bundle_archive)
         agents = Path.home() / "Library/LaunchAgents"
         agents.mkdir(parents=True, exist_ok=True)
         agent = agents / f"{LABEL}.plist"
@@ -64,7 +70,8 @@ def setup(args):
         provisioned_at = signing_profile["CreationDate"]
         installed_day = provisioned_at.replace(tzinfo=expiry(signing_profile).tzinfo).astimezone().date()
         (BASE / "installed.json").write_text(json.dumps({
-            "expires": expiry(signing_profile).isoformat(),
+            "expires": valid_until.isoformat(),
+            "archive": bundle_archive,
             "url": installed["url"],
             "last_install_day": installed_day.isoformat(),
         }) + "\n")

@@ -2,6 +2,9 @@
 """Renew the signed Podcast app on the paired iPhone when the app is closed or its profile is nearly expired."""
 
 import argparse
+import hashlib
+import shutil
+import uuid
 import datetime as dt
 import fcntl
 import json
@@ -107,9 +110,111 @@ def app_is_running(config, url, work):
                for process in processes if process.get("executable"))
 
 
-def main(prepare_only):
+NAME = 'Podcast'
+
+
+def components(app, config):
+    if NAME == 'IslandWeather':
+        yield app / 'PlugIns/Forecast.appex', dict(config, bundle=config['bundle'] + '.forecast')
+    yield app, config
+
+
+def verify_bundle(app, config):
+    dates = []
+    for part, cfg in components(app, config):
+        data = profile(part / 'embedded.mobileprovision')
+        validate(data, cfg)
+        info = plistlib.loads((part / 'Info.plist').read_bytes())
+        if info['CFBundleIdentifier'] != cfg['bundle']:
+            raise ValueError('Unexpected bundle')
+        certs = [hashlib.sha1(c).hexdigest() for c in data['DeveloperCertificates']]
+        requirement = 'anchor apple generic and (' + ' or '.join('certificate leaf = H"' + c + '"' for c in certs) + ')'
+        run('/usr/bin/codesign', '--verify', '--strict', '-R', '=' + requirement, str(part))
+        dates.append(expiry(data))
+    return min(dates)
+
+
+def save(state):
+    temp = BASE / 'installed.next'
+    temp.write_text(json.dumps(state) + '\n')
+    temp.replace(STATE)
+
+
+def capture(config, work, installed, local=None):
+    key = str(uuid.UUID(Path(urlsplit(installed['url']).path).parent.name)).upper()
+    directory = work / 'capture'
+    directory.mkdir()
+    app = directory / (NAME + '.app')
+    if local:
+        shutil.copytree(local, app, symlinks=True)
+    else:
+        run('/usr/bin/xcrun', 'devicectl', 'device', 'copy', 'from',
+            '--device', config['device_udid'], '--domain-type', 'appDataContainer',
+            '--domain-identifier', config['bundle'], '--source',
+            'Library/Caches/DevelopmentSigning/' + key + '/' + app.name,
+            '--destination', str(app), '--timeout', '90', env=xcode_environment(config), timeout=100)
+    nested = app / app.name
+    if not local and nested.is_dir() and not nested.is_symlink() and not app.is_symlink():
+        app = nested.rename(directory / 'received.app')
+        shutil.rmtree(directory / (NAME + '.app'))
+        app = app.rename(directory / (NAME + '.app'))
+    for item in [app, *app.rglob('*')]:
+        if item.is_symlink():
+            raise ValueError('Unexpected symlink in development build')
+    for part, _ in components(app, config):
+        (part / part.stem).chmod(0o755)
+    expires = verify_bundle(app, config)
+    info = plistlib.loads((app / 'Info.plist').read_bytes())
+    if (installed['version'], installed['bundleVersion']) != (info['CFBundleShortVersionString'], info['CFBundleVersion']):
+        raise ValueError('Build mismatch')
+    if installed_app(config, work)['url'] != installed['url']:
+        raise ValueError('App changed during capture')
+    previous = json.loads(STATE.read_text())
+    archive = 'build-' + uuid.uuid4().hex
+    directory.rename(BASE / archive)
+    state = dict(url=installed['url'], expires=expires.isoformat(), archive=archive,
+                 last_install_day=previous.get('last_install_day'))
+    save(state)
+    old = previous.get('archive', '')
+    if old.startswith('build-') and '/' not in old:
+        shutil.rmtree(BASE / old, ignore_errors=True)
+    log('Saved verified installed build for future renewals.')
+
+
+def resign(config, work, state, donor):
+    original = BASE / state['archive'] / (NAME + '.app')
+    verify_bundle(original, config)
+    app = work / original.name
+    shutil.copytree(original, app)
+    for part, cfg in components(app, config):
+        fresh = donor / part.relative_to(app)
+        provisioning = fresh / 'embedded.mobileprovision'
+        data = profile(provisioning)
+        validate(data, cfg)
+        identities = run('/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning', capture_output=True).stdout.decode()
+        identity = next(h for h in (hashlib.sha1(c).hexdigest().upper() for c in data['DeveloperCertificates']) if h in identities)
+        def entitlements(bundle):
+            result = run('/usr/bin/codesign', '-d', '--entitlements', ':-', str(bundle), capture_output=True)
+            return plistlib.loads(result.stdout)
+        if entitlements(part) != entitlements(fresh):
+            raise ValueError('Capabilities changed. Refresh the signing project before renewal')
+        shutil.copyfile(provisioning, part / provisioning.name)
+        run('/usr/bin/codesign', '--force', '--sign', identity,
+            '--preserve-metadata=identifier,entitlements,flags', '--generate-entitlement-der', str(part), timeout=60)
+    verify_bundle(app, config)
+    return app
+
+
+def main(prepare_only, record=None):
     config = json.loads((BASE / "config.json").read_text())
     installed_state = json.loads(STATE.read_text())
+    if record or not prepare_only:
+        with tempfile.TemporaryDirectory(dir=BASE) as path:
+            work = Path(path)
+            installed = installed_app(config, work)
+            if record or installed['url'] != installed_state['url']:
+                capture(config, work, installed, record)
+                return
     old_expiry = dt.datetime.fromisoformat(installed_state["expires"])
     now = dt.datetime.now(dt.timezone.utc)
     remaining = old_expiry - now
@@ -127,7 +232,7 @@ def main(prepare_only):
         if not prepare_only:
             installed = installed_app(config, work)
             if installed["url"] != installed_state["url"]:
-                raise ValueError("The installed app was replaced outside this job. Update the local signing snapshot before resuming")
+                raise ValueError("App changed during check. Retrying next time")
             if app_is_running(config, installed["url"], work) and not urgent:
                 log("Podcast is running. Will try again at the next scheduled check.")
                 return
@@ -135,7 +240,8 @@ def main(prepare_only):
         if not prepare_only and urgent:
             log("The profile has at most 24 hours left. Proceeding with an urgent renewal.")
 
-        app = checked_build(config, work, minimum_expiry)
+        donor = checked_build(config, work, minimum_expiry)
+        app = resign(config, work, installed_state, donor)
         new_path = app / "embedded.mobileprovision"
         new_profile = profile(new_path)
         validate(new_profile, config)
@@ -160,6 +266,7 @@ def main(prepare_only):
         new_state = BASE / "installed.next"
         new_state.write_text(json.dumps({
             "expires": new_expiry.isoformat(),
+            "archive": installed_state["archive"],
             "url": app_url,
             "last_install_day": dt.datetime.now().astimezone().date().isoformat(),
         }) + "\n")
@@ -170,6 +277,7 @@ def main(prepare_only):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--prepare-only", action="store_true", help="test signing without installing")
+    parser.add_argument("--record", type=Path, help="record a known installed local build")
     args = parser.parse_args()
     with (BASE / "renew.lock").open("a") as lock:
         try:
@@ -178,7 +286,7 @@ if __name__ == "__main__":
             log("Another signing check is already running.")
             raise SystemExit(0)
         try:
-            main(args.prepare_only)
+            main(args.prepare_only, args.record)
         except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
             log(f"Renewal deferred: {error}. See xcodebuild.log for signing details.")
             raise SystemExit(1)

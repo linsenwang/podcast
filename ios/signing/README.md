@@ -14,7 +14,7 @@
 - App 进程退出后尝试续签，安装前再查一次进程。暂停播放、切到后台或被系统挂起时，进程仍可能存在。
 - 签名剩余不超过 24 小时且当天尚未成功时，即使进程还在也会覆盖安装，可能中断播放。
 - 只安装有效期超过六天、且比手机上记录的到期日更晚的签名。手机暂时连不上或 Xcode 需要登录时，下次检查重试。
-- 任务会使用设置时保存的 Git 快照。手动安装其他版本后，用新的签名构建和对应提交重新运行设置命令。安装路径变化时，旧任务会停止覆盖安装。
+- 普通更新无需重跑设置。
 
 配置、设备标识、签名到期记录和日志保存在 `~/Library/Application Support/PodcastSigning/`。设备上的 App 数据由覆盖安装保留。
 
@@ -35,3 +35,9 @@ tail -n 20 "$HOME/Library/Application Support/PodcastSigning/renewal.log"
 launchctl bootout "gui/$(id -u)/com.yangqian.podcast-signing"
 launchctl disable "gui/$(id -u)/com.yangqian.podcast-signing"
 ```
+
+## 日常更新
+
+安装本次修改后的 Debug 版后，打开一次 App。它会在自己的 Library/Caches/DevelopmentSigning 中按安装目录 UUID 缓存当前应用包。配对 Mac 下次检查时取回并验证该包，后续只替换签名和描述文件。Xcode 项目快照仅用来申请签名。不会自动发布工作区的代码。
+
+若手机不可达、缓存被清理或验签失败，任务会停止覆盖并在下次检查重试。缓存被清理后可重新启动 App。若签名权限、开发团队或扩展结构发生变化，需更新签名项目及配置。旧版没有缓存功能，可用上面的设置命令重新登记。

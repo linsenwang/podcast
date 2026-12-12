@@ -7,6 +7,7 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     var window: UIWindow?
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        cacheDevelopmentBuild()
         let window = UIWindow(frame: UIScreen.main.bounds)
         window.rootViewController = PodcastViewController()
         window.makeKeyAndVisible()
@@ -242,6 +243,32 @@ final class PodcastViewController: UIViewController, WKNavigationDelegate, WKScr
                 self.needsSnapshot = false
                 self.sendPlayback()
             }
+        }
+    }
+}
+
+// Keep the installed development build available for the paired Mac to re-sign.
+private func cacheDevelopmentBuild() {
+    guard _isDebugAssertConfiguration() else { return }
+    DispatchQueue.global(qos: .utility).async {
+        let files = FileManager.default
+        let app = Bundle.main.bundleURL
+        guard let caches = files.urls(for: .cachesDirectory, in: .userDomainMask).first else { return }
+        let root = caches.appendingPathComponent("DevelopmentSigning", isDirectory: true)
+        let key = app.deletingLastPathComponent().lastPathComponent
+        let target = root.appendingPathComponent(key)
+        if files.fileExists(atPath: target.path) { return }
+        let temp = root.appendingPathComponent(UUID().uuidString)
+        do {
+            try files.createDirectory(at: temp, withIntermediateDirectories: true)
+            try files.copyItem(at: app, to: temp.appendingPathComponent(app.lastPathComponent))
+            try files.moveItem(at: temp, to: target)
+            for old in try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                where old.lastPathComponent != key {
+                try? files.removeItem(at: old)
+            }
+        } catch {
+            try? files.removeItem(at: temp)
         }
     }
 }
