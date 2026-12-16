@@ -6,8 +6,7 @@
      手机上走 Tailscale 经常要十几秒；条目只保留客户端真正用到的字段
      （g/t/p/u/d/i），gzip 后约 220 KiB，小了将近 10 倍。
   2. 43 个请求变成 1 个，省掉几十次往返；网络差时往返本身就占大头。
-  3. podsync 每次重写 XML 都会改 lastBuildDate/mtime，客户端用
-     If-Modified-Since 判断不出"其实没有新单集"，只好整包重下。
+  3. 回源时用单源 ETag 跳过未变的 XML。即使 XML 变了，也未必有新单集。
      这里按真正下发的字段算 ETag，没变化时直接回 304。
 
 只监听宿主回环 127.0.0.1:8102，由 podcast(nginx) 的 /api/feeds.json 反代进来。
@@ -32,10 +31,12 @@ import re
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -111,10 +112,18 @@ def _parse_date(s):
 
 # ================= 拉取与解析 =================
 
-def http_get(path):
+def http_get(path, etag=None):
     req = urllib.request.Request(ORIGIN + path, headers={'User-Agent': UA})
-    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
-        return resp.read()
+    if etag:
+        req.add_header('If-None-Match', etag)
+    try:
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
+            return resp.read(), resp.headers.get('ETag')
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code == 304 and etag:
+                return None, etag
+            raise
 
 
 def _source_url(src):
@@ -136,7 +145,7 @@ def discover_sources():
     seen = set()
 
     try:
-        root = ET.fromstring(http_get('/feeds/podsync.opml'))
+        root = ET.fromstring(http_get('/feeds/podsync.opml')[0])
     except Exception as exc:
         raise RuntimeError('读取 podsync.opml 失败: %s' % exc)
     for node in root.iter():
@@ -168,7 +177,7 @@ def discover_sources():
 
     # 外部订阅补充列表：podsync 处理不了的源才在这里，路径由 nginx 的 /ext/ 反代。
     try:
-        text = http_get('/external-feeds.tsv').decode('utf-8', 'replace')
+        text = http_get('/external-feeds.tsv')[0].decode('utf-8', 'replace')
         for raw in text.splitlines():
             line = raw.rstrip('\r')
             if not line.strip() or line.lstrip().startswith('#'):
@@ -210,6 +219,9 @@ def parse_feed(data, fid, kind):
             channel = c
             break
     if channel is None:
+        # 有些网关会把错误页当作 200 返回。不能把它缓存成成功的空订阅。
+        if _local(root.tag) != 'channel' and _child(root, 'item') is None:
+            raise ValueError('响应不是 RSS 订阅')
         channel = root
 
     feed_img = ''
@@ -261,15 +273,30 @@ def parse_feed(data, fid, kind):
     return out
 
 
+@dataclass(frozen=True)
+class ParsedFeed:
+    etag: str | None
+    digest: bytes
+    episodes: list
+
+
 def fetch_source(src, previous):
-    """在线程池里跑：成功写 episodes，失败只记 err，由 refresh 决定是否用旧数据。"""
+    """校验器与成功解析的条目一起更新；失败时保留上一对，下一轮仍可重试。"""
+    path = _source_url(src)
+    key = (src['id'], src['kind'], path)
+    cached = previous.get(key)
+    src['key'] = key
+    src['parsed'] = cached
     try:
-        data = http_get(_source_url(src))
-        digest = hashlib.sha256(data).digest()
-        cached = previous.get((src['id'], src['kind']))
-        src['episodes'] = (cached[1] if cached and cached[0] == digest else
-                           parse_feed(data, src['id'], src['kind']))
-        src['digest'] = digest
+        data, etag = http_get(path, cached.etag if cached else None)
+        if data is None:
+            src['not_modified'] = True
+        else:
+            digest = hashlib.sha256(data).digest()
+            episodes = (cached.episodes if cached and cached.digest == digest else
+                        parse_feed(data, src['id'], src['kind']))
+            src['parsed'] = ParsedFeed(etag, digest, episodes)
+        src['episodes'] = src['parsed'].episodes
         src['err'] = ''
     except Exception as exc:
         src['episodes'] = None
@@ -283,6 +310,7 @@ class Store:
         self.ready = threading.Condition()
         self.refreshing = False
         self.parsed = {}
+        self.feeds = None
         self.payload = None              # 未压缩 JSON
         self.gz = None
         self.etag = '"0"'
@@ -349,8 +377,8 @@ class Store:
 
         with ThreadPoolExecutor(max_workers=FETCH_POOL) as pool:
             list(pool.map(lambda s: fetch_source(s, self.parsed), sources))
-        self.parsed = {(s['id'], s['kind']): (s['digest'], s['episodes'])
-                       for s in sources if 'digest' in s}
+        self.parsed = {s['key']: s['parsed'] for s in sources if s['parsed'] is not None}
+        hits = sum(bool(s.get('not_modified')) for s in sources)
 
         feeds = []
         good = {}
@@ -378,6 +406,14 @@ class Store:
         at = int(time.time() * 1000)
         # 注意包里不放 at：客户端不需要，而且放进去会让每次刷新的 ETag 都变，
         # "没有新单集就回 304" 的优化就白做了。
+        # 未变化的源复用同一个 episodes 列表。标题、顺序、错误状态也要参与比较。
+        if feeds == self.feeds:
+            self.feeds = feeds
+            with self.ready:
+                self.at = at
+            LOG.info('列表未变：%d 个源 / %d 集，304 命中 %d，失败 %d',
+                     len(feeds), total, hits, failed)
+            return
         payload = json.dumps(
             {'v': 1, 'feeds': feeds},
             ensure_ascii=False, separators=(',', ':'),
@@ -391,8 +427,9 @@ class Store:
         else:
             with self.ready:
                 self.at = at
-        LOG.info('刷新完成：%d 个源 / %d 集 / %d 字节（gzip %d），失败 %d',
-                 len(feeds), total, len(payload), len(self.gz), failed)
+        self.feeds = feeds
+        LOG.info('刷新完成：%d 个源 / %d 集 / %d 字节（gzip %d），304 命中 %d，失败 %d',
+                 len(feeds), total, len(payload), len(self.gz), hits, failed)
 
     def _save_disk(self, payload):
         tmp = '%s.%d.tmp' % (CACHE_FILE, threading.get_ident())
@@ -450,7 +487,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(status)
             if ctype:
                 self.send_header('Content-Type', ctype)
-            self.send_header('Content-Length', str(len(body)))
+            if status != 304:
+                self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', cache_control)
             if etag:
                 self.send_header('ETag', etag)
