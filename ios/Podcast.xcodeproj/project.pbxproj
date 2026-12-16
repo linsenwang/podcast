@@ -4,49 +4,65 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
-		01000000000000000000000B = {isa = PBXBuildFile; fileRef = 02000000000000000000000B; };
-		02000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = file; path = "fonts/SarasaMonoSC-Regular.woff2"; sourceTree = "<group>"; };
-		01000000000000000000000A = {isa = PBXBuildFile; fileRef = 02000000000000000000000A; };
-		02000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = folder; path = "icons"; sourceTree = "<group>"; };
+		080000000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 080000000000000000000006;
+			buildPhases = (080000000000000000000004);
+			buildRules = ();
+			dependencies = (080000000000000000000009);
+			name = PodcastUITests;
+			productName = PodcastUITests;
+			productReference = 080000000000000000000003;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		080000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PodcastUITests/OfflineTests.swift; sourceTree = "<group>"; };
+		080000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = PodcastUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		080000000000000000000004 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (080000000000000000000005); runOnlyForDeploymentPostprocessing = 0; };
+		080000000000000000000005 = {isa = PBXBuildFile; fileRef = 080000000000000000000002; };
+		080000000000000000000006 = {isa = XCConfigurationList; buildConfigurations = (080000000000000000000007, 080000000000000000000008); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		080000000000000000000007 = {isa = XCBuildConfiguration; buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = com.yangqian.podcast.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = 1; TEST_TARGET_NAME = Podcast; }; name = Debug; };
+		080000000000000000000008 = {isa = XCBuildConfiguration; buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = com.yangqian.podcast.uitests; PRODUCT_NAME = "$(TARGET_NAME)"; TARGETED_DEVICE_FAMILY = 1; TEST_TARGET_NAME = Podcast; }; name = Release; };
+		080000000000000000000009 = {isa = PBXTargetDependency; target = 050000000000000000000001; targetProxy = 08000000000000000000000A; };
+		08000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 050000000000000000000002; proxyType = 1; remoteGlobalIDString = 050000000000000000000001; remoteInfo = Podcast; };
+
 		010000000000000000000001 = {isa = PBXBuildFile; fileRef = 020000000000000000000001; };
 		010000000000000000000002 = {isa = PBXBuildFile; fileRef = 020000000000000000000002; };
 		010000000000000000000003 = {isa = PBXBuildFile; fileRef = 020000000000000000000003; };
+		010000000000000000000009 = {isa = PBXBuildFile; fileRef = 020000000000000000000009; };
 		010000000000000000000004 = {isa = PBXBuildFile; fileRef = 020000000000000000000004; };
 		010000000000000000000005 = {isa = PBXBuildFile; fileRef = 020000000000000000000005; };
-		010000000000000000000009 = {isa = PBXBuildFile; fileRef = 020000000000000000000009; };
 		010000000000000000000006 = {isa = PBXBuildFile; fileRef = 020000000000000000000006; };
+		01000000000000000000000A = {isa = PBXBuildFile; fileRef = 02000000000000000000000A; };
+		01000000000000000000000B = {isa = PBXBuildFile; fileRef = 02000000000000000000000B; };
+		01000000000000000000000C = {isa = PBXBuildFile; fileRef = 02000000000000000000000C; };
 
+		020000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Library.swift; sourceTree = "<group>"; };
+		020000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Sync.swift; sourceTree = "<group>"; };
+		020000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Downloads.swift; sourceTree = "<group>"; };
+		02000000000000000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryView.swift; sourceTree = "<group>"; };
+		02000000000000000000000B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlayerView.swift; sourceTree = "<group>"; };
+		02000000000000000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Management.swift; sourceTree = "<group>"; };
 		020000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		020000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Playback.swift; sourceTree = "<group>"; };
 		020000000000000000000003 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon-120.png"; sourceTree = "<group>"; };
-		020000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.html; path = index.html; sourceTree = "<group>"; };
-		020000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = sourcecode.javascript; path = app.js; sourceTree = "<group>"; };
-		020000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = text.css; path = style.css; sourceTree = "<group>"; };
 		020000000000000000000007 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		020000000000000000000009 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon-180.png"; sourceTree = "<group>"; };
 		020000000000000000000008 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Podcast.app; sourceTree = BUILT_PRODUCTS_DIR; };
 
 		030000000000000000000001 = {
 			isa = PBXGroup;
-			children = (030000000000000000000002, 030000000000000000000003, 030000000000000000000004);
+			children = (030000000000000000000002, 080000000000000000000002, 030000000000000000000004);
 			sourceTree = "<group>";
 		};
 		030000000000000000000002 = {
 			isa = PBXGroup;
-			children = (020000000000000000000001, 020000000000000000000002, 020000000000000000000003, 020000000000000000000009, 020000000000000000000007);
+			children = (020000000000000000000001, 020000000000000000000002, 020000000000000000000004, 020000000000000000000005, 020000000000000000000006, 02000000000000000000000A, 02000000000000000000000B, 02000000000000000000000C, 020000000000000000000003, 020000000000000000000009, 020000000000000000000007);
 			path = Podcast;
-			sourceTree = "<group>";
-		};
-		030000000000000000000003 = {
-			isa = PBXGroup;
-			children = (020000000000000000000004, 02000000000000000000000B, 02000000000000000000000A, 020000000000000000000005, 020000000000000000000006);
-			name = Web;
-			path = ../www;
 			sourceTree = "<group>";
 		};
 		030000000000000000000004 = {
 			isa = PBXGroup;
-			children = (020000000000000000000008);
+			children = (020000000000000000000008, 080000000000000000000003);
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -54,13 +70,13 @@
 		040000000000000000000001 = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (010000000000000000000001, 010000000000000000000002);
+			files = (010000000000000000000001, 010000000000000000000002, 010000000000000000000004, 010000000000000000000005, 010000000000000000000006, 01000000000000000000000A, 01000000000000000000000B, 01000000000000000000000C);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		040000000000000000000002 = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = (010000000000000000000003, 01000000000000000000000B, 01000000000000000000000A, 010000000000000000000004, 010000000000000000000005, 010000000000000000000006, 010000000000000000000009);
+			files = (010000000000000000000003, 010000000000000000000009);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 
@@ -87,7 +103,7 @@
 			productRefGroup = 030000000000000000000004;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (050000000000000000000001);
+			targets = (050000000000000000000001, 080000000000000000000001);
 		};
 
 		060000000000000000000001 = {
@@ -104,7 +120,7 @@
 		};
 		070000000000000000000001 = {
 			isa = XCBuildConfiguration;
-			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; };
+			buildSettings = { ALWAYS_SEARCH_USER_PATHS = NO; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 15.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG; };
 			name = Debug;
 		};
 		070000000000000000000002 = {

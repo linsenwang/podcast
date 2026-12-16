@@ -91,8 +91,8 @@ function saveSettings() { writeLS(LS_SETTINGS, settings); }
  * 存储端是 nginx 的 WebDAV 目录 /sync/（见 podcast/nginx.conf）。
  * 每台设备只写自己那个文件（dev-xxxx.json），读的时候把别人的全拉下来合并，
  * 所以没有"谁把谁覆盖了"的问题。合并规则：
- *   · 单集进度：逐条比逻辑版本 v，大的赢 —— 不按墙上时钟算
- *   · 倍速预设：整块比逻辑版本 settingsV，同样按动作先后，老数据才退回比时间
+ *   - 单集进度：逐条比逻辑版本 v，大的赢 —— 不按墙上时钟算
+ *   - 倍速预设：整块比逻辑版本 settingsV，同样按动作先后，老数据才退回比时间
  *
  * 为什么进度不能用时间：设备间时钟可能差十几分钟，而"动作的先后"才是真语义。
  * 典型翻车：手机播完了一集（动作 5），但那次上传卡住没上去；电脑上那条更早的
@@ -553,7 +553,7 @@ async function loadBundle(force, signal) {
     const request = new AbortController();
     const cancel = () => request.abort();
     signal.addEventListener('abort', cancel);
-    const timer = !force && attempt < 2 ? setTimeout(cancel, attempt ? 9000 : 4000) : null;
+    const timer = !nativePlayback && !force && attempt < 2 ? setTimeout(cancel, attempt ? 9000 : 4000) : null;
     try {
       const res = await fetch(API_URL + (force ? '?refresh=1' : ''), {
         cache: force ? 'no-store' : 'no-cache', signal: request.signal,
@@ -568,7 +568,6 @@ async function loadBundle(force, signal) {
         err.name === 'NetworkError' || [502, 503, 504].includes(err.status);
       if (!transient || attempt >= 2) throw err;
       setStatus('正在重新连接播客服务器…');
-      await waitForPodcastRoute();
     } finally {
       clearTimeout(timer);
       signal.removeEventListener('abort', cancel);
@@ -594,6 +593,12 @@ function recoverFeeds() {
 function holdFeedsForPlayback() {
   if (!refreshCtrl) return;
   try { refreshCtrl.abort(); } catch (_) {}
+}
+
+// 只处理显示文案，保留缓存里的原始标题和单集标识。
+function displayFeed(feed) {
+  const clean = value => value?.replaceAll(String.fromCharCode(183), ' ');
+  return { ...feed, title: clean(feed.title), episodes: feed.episodes.map(e => ({ ...e, t: clean(e.t) })) };
 }
 
 function countNew(oldEps, newEps) {
@@ -647,7 +652,7 @@ async function refresh(force) {
     }
     if (!next.length) throw new Error('订阅包为空');
 
-    feeds = next;
+    feeds = next.map(displayFeed);
     await dbPutAll(next.map((f) => ({
       id: f.id, fetchedAt: f.fetchedAt, episodes: f.episodes,
     })));
@@ -872,10 +877,6 @@ function rowEl(it) {
   const meta = document.createElement('div');
   meta.className = 'ep-meta';
   // 「最近完播」视图里显示完播时间 —— 列表就是按它排的
-  // meta.textContent = it.f.title + ' · '
-  //   + (settings.doneView ? '完播于 ' + fmtDate(it.c) : fmtDate(it.e.p))
-  //   + (it.e.d ? ' · ' + fmtDur(it.e.d) : '');
-
   meta.textContent = it.f.title + '  '
     + (settings.doneView ? '完播于 ' + fmtDate(it.c) : fmtDate(it.e.p))
     + (it.e.d ? '  ' + fmtDur(it.e.d) : '');
@@ -2566,6 +2567,9 @@ if (nativePlayback) window.receivePodcastPlayback = (state) => {
       }
     }
   }
+  if (state.buffering || previous?.buffering) {
+    $('plSub').textContent = state.buffering ? '正在缓冲音频…' : current.f.title + '  ' + fmtDate(current.e.p);
+  }
   if (state.error && state.error !== previous?.error) setStatus(state.error);
   if (state.ended && !previous?.ended) setStatus('列表里没有可接着播的单集了');
   if (previous?.playing && !state.playing && state.progress.length) schedulePush(1500);
@@ -3079,27 +3083,6 @@ function restorePlayer() {
 }
 
 /* ================= 启动 ================= */
-let routeCheck;
-function waitForPodcastRoute() {
-  if (!nativePlayback || routeCheck) return routeCheck;
-  routeCheck = new Promise(resolve => {
-    const message = '正在连接播客服务器…';
-    const notice = setTimeout(() => setStatus(message), 800);
-    const timeout = setTimeout(finish, 7500);
-    function finish() {
-      clearTimeout(notice);
-      clearTimeout(timeout);
-      if ($('status').textContent === message) setStatus('');
-      delete window.podcastRouteReady;
-      routeCheck = null;
-      resolve();
-    }
-    window.podcastRouteReady = finish;
-    nativePlayback.postMessage({ action: 'warmRoute' });
-  });
-  return routeCheck;
-}
-
 async function boot() {
   applySpeedPresetRev();   // 预设表改版要赶在第一次渲染/同步之前
   applyTheme();
@@ -3120,9 +3103,15 @@ async function boot() {
         f.fetchedAt = c.fetchedAt || 0;
       }
     }
+    feeds = feeds.map(displayFeed);
     syncFeedSelect();
     render();
   }
+
+  // 缓存列表滚动不依赖同步和刷新完成。
+  new IntersectionObserver((entries) => {
+    if (entries.some((e) => e.isIntersecting)) renderMore();
+  }, { root: $('list'), rootMargin: '600px' }).observe(sentinel);
 
   // 播放器先用本地缓存摆回来，不排在同步/刷新后面
   restorePlayer();
@@ -3134,16 +3123,11 @@ async function boot() {
     }), delay(SYNC_BOOT_WAIT_MS)]);
   }
 
-  await waitForPodcastRoute();
   // 同步优先，但启动只等一小会儿：拿到最新进度就够，慢的部分转到后台。
   await Promise.race([syncPull(), delay(SYNC_BOOT_WAIT_MS)]);
   await refresh(false);
   syncFeedSelect();
   restorePlayer();          // 首次启动此时才拿到 feed 数据，再试一次
-
-  new IntersectionObserver((entries) => {
-    if (entries.some((e) => e.isIntersecting)) renderMore();
-  }, { root: $('list'), rootMargin: '600px' }).observe(sentinel);
 
   // 本机已有置顶（包括刚迁移出来的旧数据）就回写一次设备文件，
   // 别的设备下次同步才能拿到；置顶记录不多，一次 PUT 很便宜。

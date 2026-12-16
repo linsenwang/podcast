@@ -3,7 +3,7 @@ import MediaPlayer
 import MediaToolbox
 import UIKit
 
-struct Episode: Codable {
+struct Episode: Codable, Identifiable {
     let id: String
     let url: URL
     let title: String
@@ -31,11 +31,11 @@ struct Bookmark: Codable {
     let revision: Int
 }
 
-struct PlaybackSnapshot: Encodable {
-    let sequence: Int
+struct PlaybackSnapshot {
     let id: String?
     let episode: Episode?
     let playing: Bool
+    let buffering: Bool
     let ended: Bool
     let position: Double
     let duration: Double
@@ -183,7 +183,7 @@ final class Playback {
     private var playbackError: String?
     private var episode: Episode?
     private var ended = false
-    var sequence = 0
+    var source: ((Episode) -> URL)?
     var onChange: (() -> Void)?
 
     init() {
@@ -227,7 +227,8 @@ final class Playback {
     }
 
     var snapshot: PlaybackSnapshot {
-        PlaybackSnapshot(sequence: sequence, id: episode?.id, episode: episode, playing: wantsPlayback,
+        PlaybackSnapshot(id: episode?.id, episode: episode, playing: wantsPlayback,
+                         buffering: wantsPlayback && player.timeControlStatus != .playing,
                          ended: ended, position: position, duration: duration, volume: volume,
                          mixesWithMusic: mixesWithMusic, error: playbackError,
                          progress: stored.bookmarks.values.sorted { $0.revision < $1.revision })
@@ -248,6 +249,36 @@ final class Playback {
     func replaceQueue(after id: String, with episodes: [Episode]) {
         guard episode?.id == id else { return }
         queue = episodes.filter { $0.isPlayable && $0.id != id }[...]
+    }
+
+    // 保留远端地址作为持久身份，每次开播（包括自动连播和冷启动）重新解析本地文件。
+    func preferDownload(for id: String) {
+        guard let episode, episode.id == id, player.currentItem != nil,
+              let local = source?(episode), local.isFileURL else { return }
+        let at = position
+        player.pause()
+        detachItem()
+        seekTarget = at
+        if wantsPlayback { connectAndPlay(local) }
+        changed()
+    }
+
+    func downloadRemoved(for id: String) {
+        guard episode?.id == id, let asset = player.currentItem?.asset as? AVURLAsset,
+              asset.url.isFileURL else { return }
+        // 删除时停止使用本地文件，避免偷偷切换到蜂窝网络。下一次播放再解析音源。
+        pause(allowRewind: false)
+        seekTarget = position
+        detachItem()
+        changed()
+    }
+
+    func restorePosition(_ seconds: Double) {
+        guard let episode, !wantsPlayback, player.currentItem == nil, seekTarget == nil else { return }
+        self.episode = episode.at(seconds)
+        ended = false
+        persist()
+        onChange?()
     }
 
     func play() {
@@ -346,7 +377,7 @@ final class Playback {
     }
 
     func checkpoint() {
-        saveBookmark()
+        saveBookmark(finished: ended)
     }
 
     func acknowledge(_ revision: Int) {
@@ -367,7 +398,8 @@ final class Playback {
         rewindOnPlay = false
         seekTarget = episode.position > 0 ? episode.position : nil
         persist()
-        fetchArtwork(episode.artwork)
+        artworkTask?.cancel()
+        artwork = nil
     }
 
     private func start(rewind: Bool) {
@@ -394,7 +426,7 @@ final class Playback {
             let at = position
             detachItem()
             seekTarget = at > 0 ? at : nil
-            connectAndPlay(episode.url)
+            connectAndPlay(source?(episode) ?? episode.url)
             changed()
             return
         }
@@ -446,15 +478,14 @@ final class Playback {
         seekTarget = at
         loadRetries += 1
         guard let episode else { return }
-        connectAndPlay(episode.url)
+        connectAndPlay(source?(episode) ?? episode.url)
     }
 
     private func connectAndPlay(_ url: URL) {
+        if loadRetries > 0 && !url.isFileURL { warmPodcastRoute() }
         let delay = UInt64(loadRetries) * 500_000_000
         loadTask = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-            guard !Task.isCancelled else { return }
-            if url.host == "powerlinux.taild6a905.ts.net" { await PodcastRoute.prepare() }
             guard !Task.isCancelled, let self, self.wantsPlayback else { return }
             if self.seekTarget == 0 { self.seekTarget = nil }
             self.attachItem(url)
@@ -464,15 +495,11 @@ final class Playback {
 
     private func attachItem(_ url: URL) {
         let item = AVPlayerItem(url: url)
+        if !url.isFileURL { item.preferredForwardBufferDuration = 90 }
         item.audioTimePitchAlgorithm = .timeDomain
         player.replaceCurrentItem(with: item)
-        let timeout: UInt64 = loadRetries == 0 ? 6 : 10
-        loadTask = Task { [weak self, weak item] in
-            try? await Task.sleep(nanoseconds: timeout * 1_000_000_000)
-            guard !Task.isCancelled, let self, let item, self.player.currentItem === item,
-                  self.wantsPlayback, item.status == .unknown else { return }
-            self.retryLoad()
-        }
+        // 中继上获取音频元数据可能耗时几十秒。只在 AVPlayer 报错后重试，
+        // 避免按固定秒数丢弃仍在传输的 Range 请求。
         audioMixTask = Task { [weak self, weak item] in
             guard let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
                   !Task.isCancelled, let self, self.player.currentItem === item else { return }
@@ -487,8 +514,8 @@ final class Playback {
                 guard let self, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
-                    self.loadTask?.cancel()
                     self.applySeek()
+                    self.fetchArtwork(self.episode?.artwork)
                     self.changed()
                 case .failed:
                     self.retryLoad()
@@ -611,8 +638,8 @@ final class Playback {
     private func publishNowPlaying() {
         guard published, let episode else { return }
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: episode.title,
-            MPMediaItemPropertyArtist: episode.artist,
+            MPMediaItemPropertyTitle: episode.title.displayText,
+            MPMediaItemPropertyArtist: episode.artist.displayText,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: min(position, duration > 0 ? duration : position),
             MPNowPlayingInfoPropertyDefaultPlaybackRate: speed,
@@ -628,7 +655,9 @@ final class Playback {
         artwork = nil
         guard let url, ["https", "http"].contains(url.scheme) else { return }
         artworkTask = Task { [weak self] in
-            guard let (data, _) = try? await URLSession.shared.data(from: url),
+            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+            request.networkServiceType = .background
+            guard let (data, _) = try? await URLSession.shared.data(for: request),
                   !Task.isCancelled, let self, let image = UIImage(data: data) else { return }
             self.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             self.publishNowPlaying()

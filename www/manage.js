@@ -139,6 +139,9 @@ export function mount(host,close,current=''){
       if(!r.ok)throw Error('HTTP '+r.status);
       const snapshot=await r.json();
       if(dead||n!==sequence)return;
+      for(const item of [...snapshot.Channels,...(snapshot.Tasks||[]),...(snapshot.Recent||[])]){
+        if(item.Title)item.Title=item.Title.replaceAll(String.fromCharCode(183),' ');
+      }
       data=snapshot;
       render();
       $('connection').textContent='已连接';$('connection').style.color='';
