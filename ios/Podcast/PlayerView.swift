@@ -158,7 +158,7 @@ struct PlayerView: View {
     @GestureState private var dragging = false
     @State private var showingQueue = false
     @State private var showTitle = false
-    private let thumbnail: CGFloat = 68
+    private let thumbnail = QueueLayout.thumbnail
     private let queueInset: CGFloat = 10
 
     var body: some View {
@@ -518,10 +518,60 @@ private struct PlayerVolume: View {
     }
 }
 
+private enum QueueLayout {
+    static let thumbnail: CGFloat = 68
+    static let gap: CGFloat = 8
+    static let headingHeight: CGFloat = 44
+    static let headingTop = thumbnail + gap
+}
+
 private struct QueueHeadingBounds: PreferenceKey {
     static var defaultValue: Anchor<CGRect>? { nil }
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
         value = nextValue() ?? value
+    }
+}
+
+private struct QueueHeading<Heading: View>: ViewModifier {
+    let heading: Heading
+    @State private var headingY = QueueLayout.headingTop
+
+    private var cutout: some View {
+        Rectangle()
+            .frame(height: QueueLayout.headingHeight)
+            .blendMode(.destinationOut)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            // 标题和背景缺口只跟随队列自身的滚动，整页下拉时无需跨视图换算位置。
+            content
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    max(0, QueueLayout.headingTop - geometry.contentOffset.y - geometry.contentInsets.top)
+                } action: { _, y in
+                    headingY = y
+                }
+                .overlay(alignment: .top) { cutout.offset(y: headingY) }
+                .compositingGroup()
+                .overlay(alignment: .top) { heading.offset(y: headingY) }
+        } else {
+            // 旧系统沿用列表原生分区标题的吸顶位置。
+            content
+                .overlayPreferenceValue(QueueHeadingBounds.self) { anchor in
+                    if let anchor {
+                        GeometryReader { proxy in cutout.offset(y: proxy[anchor].minY) }
+                            .allowsHitTesting(false)
+                    }
+                }
+                .compositingGroup()
+                .overlayPreferenceValue(QueueHeadingBounds.self) { anchor in
+                    if let anchor {
+                        GeometryReader { proxy in heading.offset(y: proxy[anchor].minY) }
+                    }
+                }
+        }
     }
 }
 
@@ -571,7 +621,7 @@ private struct UpcomingEpisodes<Current: View>: View {
         Group {
             if library.upcoming.isEmpty {
                 VStack(spacing: 0) {
-                    current().padding(.bottom, 8)
+                    current().padding(.bottom, QueueLayout.gap)
                     heading
                     VStack(spacing: 5) {
                         Text("队列已空").font(.headline)
@@ -599,27 +649,30 @@ private struct UpcomingEpisodes<Current: View>: View {
 
     private var queue: some View {
         List {
-            // 当前单集和队列一起滚动，由同一列表负责分区标题的吸顶和回落。
             current()
-                .listRowInsets(EdgeInsets(top: 0, leading: inset, bottom: 8, trailing: inset))
+                .listRowInsets(EdgeInsets(top: 0, leading: inset, bottom: QueueLayout.gap, trailing: inset))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
-            Section {
-                ForEach(library.upcoming) { episode in
-                    row(episode)
-                        .listRowInsets(EdgeInsets(top: 4, leading: inset, bottom: 4, trailing: inset))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
-                }
-                .onMove(perform: library.moveUpcoming)
-            } header: {
+            if #available(iOS 18, *) {
                 Color.clear
-                    .frame(height: 44)
-                    .anchorPreference(key: QueueHeadingBounds.self, value: .bounds) { $0 }
-                    .accessibilityHidden(true)
+                    .frame(height: QueueLayout.headingHeight)
                     .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .accessibilityHidden(true)
+                upcomingRows
+            } else {
+                Section {
+                    upcomingRows
+                } header: {
+                    Color.clear
+                        .frame(height: QueueLayout.headingHeight)
+                        .anchorPreference(key: QueueHeadingBounds.self, value: .bounds) { $0 }
+                        .accessibilityHidden(true)
+                        .listRowInsets(EdgeInsets())
+                }
+                .listSectionSeparator(.hidden)
             }
-            .listSectionSeparator(.hidden)
         }
         .listStyle(.plain)
         .queueSpacing()
@@ -629,28 +682,7 @@ private struct UpcomingEpisodes<Current: View>: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             Color.clear.frame(height: fadeHeight).allowsHitTesting(false)
         }
-        // 保留系统的吸顶布局，只在标题范围挖空列表，让播放器本身的背景连续可见。
-        .overlayPreferenceValue(QueueHeadingBounds.self) { anchor in
-            if let anchor {
-                GeometryReader { proxy in
-                    Rectangle()
-                        .frame(height: proxy[anchor].height)
-                        .offset(y: proxy[anchor].minY)
-                        .blendMode(.destinationOut)
-                }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-            }
-        }
-        .compositingGroup()
-        .overlayPreferenceValue(QueueHeadingBounds.self) { anchor in
-            if let anchor {
-                GeometryReader { proxy in
-                    heading.padding(.horizontal, inset)
-                        .offset(y: proxy[anchor].minY)
-                }
-            }
-        }
+        .modifier(QueueHeading(heading: heading.padding(.horizontal, inset)))
         .mask {
             VStack(spacing: 0) {
                 Color.black
@@ -659,6 +691,16 @@ private struct UpcomingEpisodes<Current: View>: View {
                     .frame(height: fadeHeight)
             }
         }
+    }
+
+    private var upcomingRows: some View {
+        ForEach(library.upcoming) { episode in
+            row(episode)
+                .listRowInsets(EdgeInsets(top: 4, leading: inset, bottom: 4, trailing: inset))
+                .listRowBackground(Color.clear)
+                .listRowSeparator(.hidden)
+        }
+        .onMove(perform: library.moveUpcoming)
     }
 
     private func row(_ episode: Episode) -> some View {

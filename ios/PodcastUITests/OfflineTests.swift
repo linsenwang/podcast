@@ -586,6 +586,18 @@ final class OfflineTests: XCTestCase {
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.28))
         let second = app.buttons["upcoming.\(prefix)1/sample"]
         let firstY = second.frame.minY
+        let grabber = app.buttons["收起播放器"]
+        let restingFrame = grabber.frame
+        let handle = grabber.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        func pullAndRelease() {
+            let distance: CGFloat = 80
+            handle.press(forDuration: 0.1, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: distance)),
+                         withVelocity: .slow, thenHoldForDuration: 0.65)
+            XCTAssertTrue(grabber.wait(for: \.frame, toEqual: restingFrame, timeout: 2))
+        }
+        pullAndRelease()
+        XCTAssertEqual(heading.frame.minY, original, accuracy: 1)
+        XCTAssertEqual(second.frame.minY, firstY, accuracy: 1)
         let smallDrag = start.withOffset(CGVector(dx: 0, dy: -48))
         start.press(forDuration: 0.05, thenDragTo: smallDrag, withVelocity: .slow, thenHoldForDuration: 0.3)
         let shift = original - heading.frame.minY
@@ -596,6 +608,8 @@ final class OfflineTests: XCTestCase {
         let scrolled = capture("QueueScrolled")
         XCTAssertLessThan(heading.frame.minY, original - 55)
         let pinnedY = heading.frame.minY
+        pullAndRelease()
+        XCTAssertEqual(heading.frame.minY, pinnedY, accuracy: 1)
         // 在相同屏幕坐标比较标题边缘，避开封面、文字和滚动条。
         let center = heading.frame.midY
         let width = app.frame.width
@@ -624,7 +638,13 @@ final class OfflineTests: XCTestCase {
         app.buttons["播放队列"].tap()
         XCTAssertTrue(heading.waitForNonExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["第 1 集 海边散步"].exists)
-        app.buttons["收起播放器"].tap()
+        app.buttons["播放队列"].tap()
+        XCTAssertTrue(heading.waitForExistence(timeout: 3))
+        XCTAssertEqual(heading.frame.minY, original, accuracy: 1)
+        handle.press(forDuration: 0.1, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: 265)),
+                     withVelocity: .fast, thenHoldForDuration: 0.5)
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(app.buttons["展开播放器，第 1 集 海边散步"].waitForExistence(timeout: 3))
     }
 
     @MainActor
@@ -637,12 +657,14 @@ final class OfflineTests: XCTestCase {
         let expand = app.buttons["展开播放器，第一集"]
         XCTAssertTrue(expand.waitForExistence(timeout: 5))
         app.buttons["暂停"].tap()
+        XCTAssertTrue(app.buttons["播放"].waitForExistence(timeout: 3))
         expand.tap()
         let queue = app.buttons["播放队列"]
         XCTAssertTrue(queue.waitForExistence(timeout: 5))
         if !queue.isHittable { app.swipeUp() }
         let playback = app.buttons["fullPlaybackToggle"]
         let playbackY = playback.frame.midY
+        XCTAssertEqual(playback.label, "播放")
         queue.tap()
         XCTAssertTrue(second.waitForExistence(timeout: 5))
         XCTAssertTrue(third.exists)
@@ -653,6 +675,8 @@ final class OfflineTests: XCTestCase {
         screenshot.lifetime = .keepAlways
         add(screenshot)
         let options = app.buttons["队列选项"]
+        let heading = app.staticTexts["接下来播放"]
+        let headingY = heading.frame.minY
         XCTAssertFalse(app.buttons["添加单集"].exists)
         let automatic = app.buttons["自动连播"]
         options.tap()
@@ -666,6 +690,7 @@ final class OfflineTests: XCTestCase {
         app.navigationBars.buttons["完成"].tap()
         XCTAssertTrue(second.waitForExistence(timeout: 3))
         XCTAssertFalse(third.exists)
+        XCTAssertEqual(heading.frame.minY, headingY, accuracy: 1)
         options.tap()
         automatic.tap()
         XCTAssertTrue(third.waitForExistence(timeout: 3))
