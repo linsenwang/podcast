@@ -49,7 +49,8 @@ struct SyncDocument: Codable {
     }
 
     mutating func pin(_ id: String, version: Int) {
-        let value = ListeningRecord(on: pins?[id]?.on == 1 ? 0 : 1, v: version, dv: tag)
+        if pins == nil { pins = [:] }
+        let value = ListeningRecord(u: now, on: pins?[id]?.on == 1 ? 0 : 1, v: version, dv: tag)
         pins?[id] = value
     }
 
@@ -63,6 +64,7 @@ struct SyncDocument: Codable {
         for (id, item) in remote.progress where item.rank > (progress[id]?.rank ?? (-1, "")) {
             progress[id] = item
         }
+        if pins == nil { pins = [:] }
         for (id, pin) in remote.pins ?? [:] where pin.rank > (pins?[id]?.rank ?? (-1, "")) {
             pins?[id] = pin
         }

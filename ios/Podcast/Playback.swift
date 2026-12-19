@@ -43,10 +43,12 @@ struct PlaybackSnapshot {
     let mixesWithMusic: Bool
     let error: String?
     let progress: [Bookmark]
+
+    var volumeLimit: Double { Double(PodcastGain.maximum(mixing: mixesWithMusic)) }
 }
 
 private final class PodcastGain {
-    static let maximum: Float = 3
+    static func maximum(mixing: Bool) -> Float { mixing ? 3 : 1 }
 
     private let lock = NSLock()
     private var gain: Float = 1
@@ -183,13 +185,13 @@ final class Playback {
     private var playbackError: String?
     private var episode: Episode?
     private var ended = false
-    var source: ((Episode) -> URL)?
+    var source: (Episode) -> URL? = { $0.url }
     var onChange: (() -> Void)?
 
     init() {
         mixesWithMusic = UserDefaults.standard.bool(forKey: mixingKey)
         if let savedVolume = UserDefaults.standard.object(forKey: volumeKey) as? NSNumber,
-           (0...PodcastGain.maximum).contains(savedVolume.floatValue) {
+           (0...PodcastGain.maximum(mixing: true)).contains(savedVolume.floatValue) {
             volume = savedVolume.floatValue
         }
         applyVolume()
@@ -234,6 +236,12 @@ final class Playback {
                          progress: stored.bookmarks.values.sorted { $0.revision < $1.revision })
     }
 
+    func prepare(_ episode: Episode) {
+        guard self.episode == nil, episode.isPlayable else { return }
+        select(episode)
+        changed()
+    }
+
     func load(_ episode: Episode, speed: Double) {
         guard episode.isPlayable else {
             onChange?()
@@ -249,12 +257,14 @@ final class Playback {
     func replaceQueue(after id: String, with episodes: [Episode]) {
         guard episode?.id == id else { return }
         queue = episodes.filter { $0.isPlayable && $0.id != id }[...]
+        updateRemoteCommands()
     }
 
     // 保留远端地址作为持久身份，每次开播（包括自动连播和冷启动）重新解析本地文件。
     func preferDownload(for id: String) {
         guard let episode, episode.id == id, player.currentItem != nil,
-              let local = source?(episode), local.isFileURL else { return }
+              let local = source(episode), local.isFileURL,
+              (player.currentItem?.asset as? AVURLAsset)?.url != local else { return }
         let at = position
         player.pause()
         detachItem()
@@ -291,10 +301,16 @@ final class Playback {
 
     func clear() {
         checkpoint()
+        resetSelection()
+    }
+
+    private func resetSelection() {
         wantsPlayback = false
         resumeAfterInterruption = false
         player.pause()
         detachItem()
+        artworkTask?.cancel()
+        artwork = nil
         episode = nil
         seekTarget = nil
         queue = []
@@ -328,24 +344,26 @@ final class Playback {
 
     func setVolume(_ value: Double) {
         guard value.isFinite else { return }
-        volume = Float(min(max(value, 0), Double(PodcastGain.maximum)))
+        volume = Float(max(value, 0))
         applyVolume()
-        UserDefaults.standard.set(volume, forKey: volumeKey)
         onChange?()
     }
 
     private func applyVolume() {
+        volume = min(volume, PodcastGain.maximum(mixing: mixesWithMusic))
+        UserDefaults.standard.set(volume, forKey: volumeKey)
         player.volume = min(volume, 1)
         gain.update(max(volume, 1))
     }
 
     func setMixesWithMusic(_ enabled: Bool) {
         guard enabled != mixesWithMusic else { onChange?(); return }
-        if wantsPlayback {
+        let wasPlaying = wantsPlayback
+        defer {
+            if wasPlaying && wantsPlayback && seekTarget == nil { player.playImmediately(atRate: speed) }
+        }
+        if wasPlaying {
             player.pause()
-            defer {
-                if wantsPlayback && seekTarget == nil { player.playImmediately(atRate: speed) }
-            }
             try? session.setActive(false, options: enabled ? .notifyOthersOnDeactivation : [])
             do {
                 try activateSession(mixing: enabled)
@@ -365,6 +383,8 @@ final class Playback {
         }
         mixesWithMusic = enabled
         UserDefaults.standard.set(enabled, forKey: mixingKey)
+        // 先撤掉额外增益，再恢复播放。低于 100% 的个人音量保持不变。
+        applyVolume()
         playbackError = nil
         changed()
     }
@@ -426,7 +446,7 @@ final class Playback {
             let at = position
             detachItem()
             seekTarget = at > 0 ? at : nil
-            connectAndPlay(source?(episode) ?? episode.url)
+            connectAndPlay(source(episode))
             changed()
             return
         }
@@ -478,10 +498,14 @@ final class Playback {
         seekTarget = at
         loadRetries += 1
         guard let episode else { return }
-        connectAndPlay(source?(episode) ?? episode.url)
+        connectAndPlay(source(episode))
     }
 
-    private func connectAndPlay(_ url: URL) {
+    private func connectAndPlay(_ source: URL?) {
+        guard let url = source else {
+            fail("下载文件不可用，请重新下载")
+            return
+        }
         if loadRetries > 0 && !url.isFileURL { warmPodcastRoute() }
         let delay = UInt64(loadRetries) * 500_000_000
         loadTask = Task { [weak self] in
@@ -563,18 +587,23 @@ final class Playback {
             fail("音频提前结束，点播放重试")
             return
         }
-        wantsPlayback = false
+        guard seekTarget == nil else { return }
         ended = true
-        seekTarget = nil
         saveBookmark(finished: true)
-        if let next = queue.popFirst() {
-            select(next)
-            start(rewind: false)
-        } else {
-            player.pause()
-            changed()
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        advance()
+    }
+
+    // 完播记录已经写入，切集时不能再用旧播放位置覆盖它。
+    func advance() {
+        guard let next = queue.popFirst() else {
+            resetSelection()
+            return
         }
+        let autoplay = wantsPlayback
+        resumeAfterInterruption = false
+        select(next)
+        if autoplay { start(rewind: false) }
+        else { changed() }
     }
 
     private func fail(_ message: String) {
@@ -669,6 +698,11 @@ final class Playback {
         commands.skipBackwardCommand.preferredIntervals = [10]
         commands.skipForwardCommand.preferredIntervals = [30]
         install(commands.playCommand) { player, _ in player.play() }
+        install(commands.nextTrackCommand) { player, _ in
+            guard !player.queue.isEmpty else { return }
+            player.checkpoint()
+            player.advance()
+        }
         install(commands.pauseCommand) { player, _ in player.pause() }
         install(commands.togglePlayPauseCommand) { player, _ in
             if player.wantsPlayback { player.pause() } else { player.play() }
@@ -698,6 +732,7 @@ final class Playback {
     private func updateRemoteCommands() {
         let commands = MPRemoteCommandCenter.shared()
         let available = episode != nil
+        commands.nextTrackCommand.isEnabled = !queue.isEmpty
         commands.playCommand.isEnabled = available && !wantsPlayback
         commands.pauseCommand.isEnabled = available && wantsPlayback
         commands.togglePlayPauseCommand.isEnabled = available

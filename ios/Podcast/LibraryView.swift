@@ -1,5 +1,28 @@
 import SwiftUI
 
+// NavigationStack 外层的安全区不会可靠地传到各个滚动视图。
+// 播放器常驻在导航栈上方，滚动内容在页面内为它留出空间。
+private struct MiniPlayerInset: ViewModifier {
+    @EnvironmentObject private var library: Library
+
+    func body(content: Content) -> some View {
+        content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if library.current != nil {
+                Color.clear.frame(height: MiniPlayer.height + MiniPlayer.bottomSpacing)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+extension View {
+    func reservingMiniPlayer() -> some View { modifier(MiniPlayerInset()) }
+
+    func firstListRow(_ first: Bool = true) -> some View {
+        listRowSeparator(first ? .hidden : .automatic, edges: .top)
+    }
+}
+
 extension Color {
     static let podcast = Color(uiColor: UIColor { trait in
         trait.userInterfaceStyle == .dark
@@ -8,7 +31,7 @@ extension Color {
     })
 }
 
-private func length(_ duration: Double) -> String {
+func length(_ duration: Double) -> String {
     let seconds = max(1, Int(duration))
     if seconds < 60 { return "\(seconds) 秒" }
     if seconds < 3600 { return "\(seconds / 60) 分钟" }
@@ -25,19 +48,40 @@ private let imageCache = NSCache<NSURL, UIImage>()
 struct Cover: View {
     let episode: Episode
     var radius: CGFloat = 8
+    var fadeIn = false
     @State private var art: UIImage?
     @State private var loaded: URL?
 
+    private var artwork: UIImage? {
+        guard let url = episode.artwork else { return nil }
+        // 展开时首帧就复用迷你播放器缓存的图片，避免背景先显示占位色。
+        return loaded == url ? art : imageCache.object(forKey: url as NSURL)
+    }
+
+    private var tint: Color {
+        let colors: [Color] = [.indigo, .teal, .blue, .orange, .purple, .mint, .pink]
+        return colors[episode.feed.utf8.reduce(0) { ($0 * 31 + Int($1)) % colors.count }]
+    }
+
     var body: some View {
-        ZStack {
-            Color(uiColor: .secondarySystemBackground)
-            if episode.artwork == nil {
-                Image(systemName: "antenna.radiowaves.left.and.right").font(.title2).foregroundStyle(.secondary)
-            }
-            if let art, loaded == episode.artwork {
-                Color.clear.overlay(Image(uiImage: art).resizable().scaledToFill())
+        let image = artwork
+        Color(uiColor: .secondarySystemBackground).overlay {
+            if let art = image {
+                Image(uiImage: art).resizable().scaledToFill()
+            } else {
+                GeometryReader { geo in
+                    let size = min(geo.size.width, geo.size.height)
+                    LinearGradient(colors: [tint, tint.opacity(0.65)], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        .overlay(Color.black.opacity(0.12))
+                        .overlay {
+                            Text(String(episode.artist.displayText.trimmingCharacters(in: .whitespaces).prefix(2)))
+                                .font(.system(size: size * 0.34, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white).lineLimit(1)
+                        }
+                }
             }
         }
+        .animation(fadeIn ? .easeOut(duration: 0.16) : nil, value: image != nil)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(.primary.opacity(0.08)))
         .accessibilityHidden(true)
@@ -62,11 +106,44 @@ struct Cover: View {
 
 struct LibraryView: View {
     @EnvironmentObject private var library: Library
-    @EnvironmentObject private var downloads: Downloads
+    @EnvironmentObject private var playlists: Playlists
+    @State private var downloadMessage: String?
     @State private var settings = false
     @State private var tab = 0
+    @State private var miniArtwork = CGRect.zero
+    @State private var playerMounted = false
 
     var body: some View {
+        ZStack {
+            tabs
+                .allowsHitTesting(!library.expanded)
+                .accessibilityHidden(library.expanded)
+            if library.expanded || playerMounted {
+                PlayerView(miniArtwork: miniArtwork)
+                    .zIndex(1)
+                    .task(id: library.expanded) {
+                        if library.expanded {
+                            playerMounted = true
+                        } else {
+                            do { try await Task.sleep(nanoseconds: PlayerView.transitionNanoseconds) }
+                            catch { return }
+                            playerMounted = false
+                        }
+                    }
+            }
+        }
+        .sheet(item: $playlists.adding) { episode in
+            AddToPlaylistView(episode: episode)
+        }
+        .onChange(of: tab) { _ in library.dismissUndo() }
+        .sheet(isPresented: $settings) { SettingsView() }
+        .onReceive(library.downloads.$message) { downloadMessage = $0 }
+        .alert("下载出错", isPresented: Binding(get: { downloadMessage != nil }, set: { if !$0 { library.downloads.message = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(downloadMessage ?? "") }
+    }
+
+    private var tabs: some View {
         TabView(selection: $tab) {
             navigation {
                 EpisodesView(settings: $settings)
@@ -75,84 +152,146 @@ struct LibraryView: View {
                 CollectionView(settings: $settings)
             }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }.tag(1)
             navigation {
-                SearchView(settings: $settings)
-            }.tabItem { Label("搜索", systemImage: "magnifyingglass") }.tag(2)
+                Management()
+            }.tabItem { Label("管理", systemImage: "server.rack") }.tag(2)
         }
-        .sheet(isPresented: $library.expanded) { PlayerView() }
-        .sheet(isPresented: $settings) { SettingsView() }
-        .alert("下载出错", isPresented: Binding(get: { downloads.message != nil }, set: { if !$0 { downloads.message = nil } })) {
-            Button("好") { downloads.message = nil }
-        } message: { Text(downloads.message ?? "") }
     }
 
-    private func navigation<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-        NavigationView { content() }
-            .navigationViewStyle(.stack)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                MiniPlayer(episode: library.current)
-                    .padding(.horizontal, 12).padding(.bottom, 6)
-                    .background {
-                        LinearGradient(colors: [.clear, Color(uiColor: .systemBackground)],
-                                       startPoint: .top, endPoint: .center)
-                            .ignoresSafeArea(edges: .bottom)
+    @ViewBuilder private func navigation<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        Group {
+            if #available(iOS 16, *) { NavigationStack { content() } }
+            else { NavigationView { content() }.navigationViewStyle(.stack) }
+        }
+        .overlay(alignment: .bottom) {
+            VStack(spacing: 8) {
+                if let message = library.queueNotice {
+                    Label(message, systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium)).padding(.vertical, 10).padding(.horizontal, 16)
+                        .background(.regularMaterial, in: Capsule()).padding(.bottom, 4)
+                }
+                Group {
+                    if let episode = library.current {
+                        MiniPlayer(episode: episode) { frame in
+                            miniArtwork = frame
+                            library.expanded = true
+                        }
+                        .padding(.horizontal, 12).padding(.bottom, MiniPlayer.bottomSpacing)
+                    } else {
+                        Color.clear.frame(height: 0)
                     }
+                }
+                .background { BottomBarBackdrop(hasPlayer: library.current != nil) }
             }
+        }
+    }
+}
+
+private struct BottomBarBackdrop: View {
+    let hasPlayer: Bool
+
+    var body: some View {
+        Rectangle()
+            .fill(.regularMaterial)
+            .overlay(Color(uiColor: .systemBackground).opacity(0.36))
+            .mask {
+                VStack(spacing: 0) {
+                    if hasPlayer {
+                        LinearGradient(colors: [.clear, .black.opacity(0.35), .black],
+                                       startPoint: .top, endPoint: .bottom)
+                            .frame(height: MiniPlayer.height)
+                    }
+                    Color.black
+                }
+            }
+            .ignoresSafeArea(.container, edges: .bottom)
+            .allowsHitTesting(false)
+    }
+}
+
+private struct SettingsMenu<Options: View>: View {
+    let title: String
+    @Binding var settings: Bool
+    @ViewBuilder var options: () -> Options
+
+    var body: some View {
+        Menu {
+            options()
+            Divider()
+            Button { settings = true } label: { menuLabel("设置", systemImage: "gearshape") }
+        } label: {
+            Image(systemName: "ellipsis")
+        }.accessibilityLabel(title)
     }
 }
 
 private struct CollectionView: View {
     @EnvironmentObject private var library: Library
     @Binding var settings: Bool
+    @EnvironmentObject private var downloads: Downloads
     @AppStorage("libraryOldest") private var oldest = false
 
+    @State private var query = ""
+
     var body: some View {
+        Group {
+            if query.isEmpty { collection }
+            else { SearchResults(settings: $settings, query: query) }
+        }
+        .reservingMiniPlayer()
+        .navigationTitle("资料库").navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "节目或单集")
+        .toolbar {
+            SettingsMenu(title: "资料库选项与设置", settings: $settings) {
+                showOrder
+                Divider()
+                Toggle(isOn: $library.downloadLatest) {
+                    menuLabel("自动下载最新单集", systemImage: "arrow.down.circle")
+                }
+            }
+        }
+    }
+
+    private var showOrder: some View {
+        Button { oldest.toggle() } label: {
+            menuLabel(oldest ? "最近更新" : "最早更新", systemImage: oldest ? "arrow.down" : "arrow.up")
+        }
+    }
+
+    private var collection: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 14) {
-                    Text("资料库").font(.largeTitle.bold()).accessibilityAddTraits(.isHeader)
-                    Spacer()
-                    Button { settings = true } label: {
-                        Image(systemName: "gearshape").font(.title2)
-                            .frame(width: 44, height: 44).contentShape(Rectangle())
-                    }.accessibilityLabel("设置")
-                }
-                .frame(minHeight: 54)
-                .padding(.top, 8).padding(.trailing, 20)
-                Divider()
-                entry("节目", icon: "square.stack") { Subscriptions(settings: $settings) }
-                entry("置顶", icon: "pin") { PinnedView() }
-                entry("已下载", icon: "arrow.down.circle") { OfflineView(settings: $settings) }
+                entry("节目", icon: "square.stack", count: library.feeds.count) { Subscriptions(settings: $settings) }
+                entry("播放列表", icon: "music.note.list") { PlaylistsView() }
+                entry("收藏", icon: "heart", count: library.favorites.count) { FavoritesView() }
+                entry("置顶", icon: "pin", count: library.pinnedEpisodes.count) { PinnedView() }
+                entry("已下载", icon: "arrow.down.circle", count: downloads.items.values.filter(\.ready).count) { OfflineView(settings: $settings) }
                 entry("最新单集", icon: "clock") { LatestView() }
-                Menu {
-                    Picker("节目排序", selection: $oldest) {
-                        Text("最近更新").tag(false)
-                        Text("最早更新").tag(true)
-                    }
-                } label: {
+                Button { oldest.toggle() } label: {
                     HStack(spacing: 6) {
                         Text(oldest ? "最早更新" : "最近更新").font(.title2.bold()).foregroundStyle(.primary)
-                        Image(systemName: "chevron.down").font(.subheadline.bold()).foregroundStyle(.secondary)
+                        Image(systemName: oldest ? "arrow.up" : "arrow.down").font(.subheadline.bold()).foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
                     }.frame(minHeight: 44)
                 }.buttonStyle(.plain).accessibilityHint("更改节目排序")
                     .padding(.top, 30).padding(.bottom, 4)
                 ShowGrid(settings: $settings, oldest: oldest).padding(.trailing, 20)
             }.padding(.leading, 20).padding(.bottom, 20)
         }
-        .navigationTitle("资料库").navigationBarHidden(true)
         .refreshable { await library.refresh() }
     }
 
-    @ViewBuilder private func entry<Destination: View>(_ text: String, icon: String,
+    @ViewBuilder private func entry<Destination: View>(_ text: String, icon: String, count: Int? = nil,
                                            @ViewBuilder destination: () -> Destination) -> some View {
-        NavigationLink(destination: destination().navigationBarHidden(false)) {
+        NavigationLink(destination: destination()) {
             HStack(spacing: 16) {
                 Image(systemName: icon).font(.system(size: 22)).foregroundStyle(Color.podcast).frame(width: 24)
-                Text(text).font(.title2)
+                Text(text).font(.title3)
                 Spacer()
+                if let count { Text("\(count)").monospacedDigit().foregroundStyle(.secondary).accessibilityHidden(true) }
                 Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(Color(uiColor: .tertiaryLabel))
             }
-            .frame(minHeight: 47.75).padding(.trailing, 22).contentShape(Rectangle())
+            .frame(minHeight: 52).padding(.trailing, 22).contentShape(Rectangle())
         }.buttonStyle(.plain)
         Divider()
     }
@@ -162,7 +301,7 @@ private struct ShowGrid: View {
     @EnvironmentObject private var library: Library
     @Binding var settings: Bool
     let oldest: Bool
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: 2)
+    private let columns = [GridItem(.adaptive(minimum: 138), spacing: 16)]
 
     private var shows: [(feed: Feed, episode: Episode)] {
         library.feeds.compactMap { feed -> (feed: Feed, episode: Episode)? in
@@ -191,16 +330,34 @@ private struct ShowGrid: View {
                 }
                 ForEach(shows, id: \.feed.id) { show in
                     NavigationLink {
-                        EpisodesView(settings: $settings, feed: show.feed).navigationBarHidden(false)
+                        EpisodesView(settings: $settings, feed: show.feed)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
-                            Cover(episode: show.episode, radius: 4).aspectRatio(1, contentMode: .fit)
-                            Text(show.feed.title.displayText).font(.subheadline).lineLimit(1)
+                            Cover(episode: show.episode, radius: 10).aspectRatio(1, contentMode: .fit)
+                            Text(show.feed.title.displayText).font(.subheadline.weight(.medium)).lineLimit(1)
+                            let count = show.feed.episodes.lazy.filter { !library.finished($0) }.count
+                            Text(count == 0 ? "全部听完" : "\(count) 集未完播")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }.buttonStyle(.plain)
                 }
             }
         }
+    }
+}
+
+private struct FavoritesView: View {
+    @EnvironmentObject private var library: Library
+    var body: some View {
+        List {
+            if library.favorites.isEmpty {
+                Placeholder(symbol: "heart", title: "还没有收藏单集", detail: "长按单集，轻点「收藏」。")
+                    .listRowSeparator(.hidden)
+            }
+            ForEach(library.favorites) { episode in
+                EpisodeRow(episode: episode, favoritesOnly: true).firstListRow(episode.id == library.favorites.first?.id)
+            }
+        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("收藏")
     }
 }
 
@@ -212,8 +369,10 @@ private struct PinnedView: View {
                 Placeholder(symbol: "pin", title: "还没有置顶单集", detail: "在单集上向右滑动，轻点「置顶」。")
                     .listRowSeparator(.hidden)
             }
-            ForEach(library.pinnedEpisodes) { EpisodeRow(episode: $0, pinsOnly: true) }
-        }.listStyle(.plain).navigationTitle("置顶")
+            ForEach(library.pinnedEpisodes) { episode in
+                EpisodeRow(episode: episode, pinsOnly: true).firstListRow(episode.id == library.pinnedEpisodes.first?.id)
+            }
+        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("置顶")
         .toolbar {
             if !library.finishedPins.isEmpty {
                 Button("取消已完播置顶") { library.unpinFinished() }
@@ -225,18 +384,24 @@ private struct PinnedView: View {
 private struct LatestView: View {
     @EnvironmentObject private var library: Library
     var body: some View {
-        List(library.ordered.sorted { $0.published > $1.published }) { episode in
-            EpisodeRow(episode: episode)
+        List {
+            if library.ordered.isEmpty {
+                Placeholder(symbol: "clock", title: "暂无单集", detail: "下拉刷新订阅").listRowSeparator(.hidden)
+            }
+            let latest = library.latestEpisodes
+            ForEach(latest) { episode in
+                EpisodeRow(episode: episode, latest: true).firstListRow(episode.id == latest.first?.id)
+            }
         }
-        .listStyle(.plain).navigationTitle("最新单集")
+        .listStyle(.plain).reservingMiniPlayer().navigationTitle("最新单集")
         .refreshable { await library.refresh() }
     }
 }
 
-private struct SearchView: View {
+private struct SearchResults: View {
     @EnvironmentObject private var library: Library
     @Binding var settings: Bool
-    @State private var query = ""
+    let query: String
     var body: some View {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let shows = library.feeds.filter { !text.isEmpty && $0.title.localizedCaseInsensitiveContains(text) }
@@ -252,15 +417,20 @@ private struct SearchView: View {
             if !shows.isEmpty {
                 Section("节目") {
                     ForEach(shows) { feed in
-                        NavigationLink(feed.title.displayText) { EpisodesView(settings: $settings, feed: feed) }
+                        NavigationLink { EpisodesView(settings: $settings, feed: feed) } label: {
+                            ShowRow(feed: feed)
+                        }.firstListRow(feed.id == shows.first?.id)
                     }
                 }
             }
             if !matches.isEmpty {
-                Section("单集") { ForEach(matches) { EpisodeRow(episode: $0) } }
+                Section("单集 · \(matches.count)") {
+                    ForEach(matches) { episode in
+                        EpisodeRow(episode: episode, search: text).firstListRow(episode.id == matches.first?.id)
+                    }
+                }
             }
-        }.listStyle(.plain).navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "节目或单集")
+        }.listStyle(.plain)
     }
 }
 
@@ -287,30 +457,56 @@ private struct EpisodesView: View {
     @State private var confirm = false
     @State private var query = ""
 
+    private var show: Feed? {
+        guard let feed else { return nil }
+        return library.feeds.first { $0.id == feed.id } ?? feed
+    }
+
+    private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var visible: [Episode] {
+        let text = search
         let results = library.ordered.filter {
             (feed == nil || feed?.id == $0.feed) &&
             (done ? library.finished($0) : (!hideFinished || !library.finished($0))) &&
-            (query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) || $0.artist.localizedCaseInsensitiveContains(query))
+            (text.isEmpty || $0.title.localizedCaseInsensitiveContains(text))
         }
         if !done { return results }
         let records = library.history.progress
         return results.sorted { (records[$0.id]?.c ?? 0) > (records[$1.id]?.c ?? 0) }
     }
 
-    @ViewBuilder
     var body: some View {
-        if let feed {
+        if let show {
             episodeList
-                .navigationTitle(feed.title.displayText)
+                .navigationTitle(show.title.displayText)
                 .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索单集")
+                .safeAreaInset(edge: .bottom) {
+                    if let undo = library.undo, undo.feedID == show.id {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                            Text("已标记 \(undo.previous.count) 集完播").font(.subheadline)
+                            Spacer(minLength: 0)
+                            Button("撤销", action: library.undoComplete).font(.headline).frame(minHeight: 44)
+                            Button(action: library.dismissUndo) {
+                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    .frame(width: 40, height: 44)
+                            }.accessibilityLabel("关闭提示")
+                        }
+                        .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 3)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                        .shadow(color: .black.opacity(0.10), radius: 10, y: 3)
+                        .padding(.horizontal, 12).padding(.bottom, 8)
+                    }
+                }
+                .onDisappear { if library.undo?.feedID == show.id { library.dismissUndo() } }
         } else {
-            episodeList
+            episodeList.navigationTitle(hideFinished ? "待收听" : "全部单集")
         }
     }
 
     private var pinToggle: some View {
-        Button { withAnimation { collapsed.toggle() } } label: {
+        Button { withAnimation(.easeInOut(duration: 0.18)) { collapsed.toggle() } } label: {
             Image(systemName: collapsed ? "pin" : "pin.fill")
         }
         .accessibilityLabel(collapsed ? "展开置顶" : "收起置顶")
@@ -320,99 +516,100 @@ private struct EpisodesView: View {
     private var episodeList: some View {
         let episodes = visible
         let pins = episodes.prefix { !done && library.pinned($0) }
-        let regular = episodes.dropFirst(pins.count)
-        let firstID = collapsed ? regular.first?.id : episodes.first?.id
+        let rows = episodes.dropFirst(collapsed && search.isEmpty ? pins.count : 0)
         return List {
-            if let notice = library.notice {
+            if let notice = library.notice, !library.refreshing {
                 Button { Task { await library.refresh() } } label: {
-                    Label(notice, systemImage: "arrow.clockwise.icloud")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                }
+                    HStack {
+                        Label(notice, systemImage: "icloud.slash")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("重试").font(.subheadline.weight(.medium))
+                    }
+                }.firstListRow()
             }
-            if !library.undo.isEmpty {
-                HStack {
-                    Text("已标记 \(library.undo.count) 集完播").font(.subheadline)
-                    Spacer()
-                    Button("撤销") { library.undoComplete() }
-                    Button { library.undo = [:] } label: { Image(systemName: "xmark.circle.fill") }
-                        .accessibilityLabel("关闭")
-                }.buttonStyle(.borderless)
-            }
-            if !collapsed {
-                ForEach(pins) { episode in
-                    EpisodeRow(episode: episode, feed: feed?.id, compact: feed == nil)
-                        .listRowSeparator(feed == nil && episode.id == firstID ? .hidden : .automatic, edges: .top)
-                }
-            }
-            if !regular.isEmpty {
-                if feed != nil {
-                    Text(done ? "最近完播" : (!query.isEmpty ? "搜索结果" : library.newestFirst ? "最新单集" : "最早单集"))
-                        .font(.title2.bold()).listRowSeparator(.hidden)
-                }
-                ForEach(regular) { episode in
-                    EpisodeRow(episode: episode, feed: feed?.id, compact: feed == nil)
-                        .listRowSeparator(feed == nil && episode.id == firstID ? .hidden : .automatic, edges: .top)
-                }
-            } else if pins.isEmpty {
-                if library.refreshing && library.feeds.isEmpty {
-                    ProgressView("正在读取订阅…").frame(maxWidth: .infinity).padding(.top, 100).listRowSeparator(.hidden)
-                } else {
-                    Placeholder(symbol: query.isEmpty ? "headphones" : "magnifyingglass",
-                                title: query.isEmpty ? "暂无单集" : "没有找到相关单集",
-                                detail: query.isEmpty ? "下拉刷新或调整筛选条件" : "试试其他关键词")
-                        .listRowSeparator(.hidden)
-                }
-            }
+            ForEach(rows) { row($0).firstListRow($0.id == rows.first?.id) }
+            if episodes.isEmpty { emptyState.listRowSeparator(.hidden) }
         }
         .listStyle(.plain)
+        .reservingMiniPlayer()
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await library.refresh() }
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarLeading) {
-                if feed == nil {
-                    if done { Text("最近完播").font(.subheadline.bold()) }
-                    else if !pins.isEmpty { pinToggle }
-                }
+                if feed == nil && !pins.isEmpty { pinToggle }
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if feed != nil && !pins.isEmpty { pinToggle }
+                if feed != nil && !pins.isEmpty && search.isEmpty { pinToggle }
                 if !done {
                     Button { hideFinished.toggle() } label: {
-                        Image(systemName: "line.3.horizontal.decrease")
+                        Image(systemName: feed == nil ? "line.3.horizontal.decrease" :
+                                hideFinished ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                             .foregroundStyle(hideFinished ? Color.podcast : Color.secondary)
                     }
                     .accessibilityLabel(hideFinished ? "显示已完播" : "隐藏已完播")
                 }
-                Menu {
-                    Picker("单集", selection: $done) {
-                        Text("节目列表").tag(false)
-                        Text("最近完播").tag(true)
-                    }
-                    if !done {
-                        Picker("排序", selection: $library.newestFirst) {
-                            Text("最新在前").tag(true)
-                            Text("最早在前").tag(false)
-                        }
-                    }
-                    if feed != nil {
-                        Button { confirm = true } label: { menuLabel("全部标为已完播", systemImage: "checkmark.circle") }
-                    } else if !library.finishedPins.isEmpty {
-                        Button { library.unpinFinished() } label: {
-                            menuLabel("取消已完播置顶", systemImage: "pin.slash")
-                        }
-                    }
-                    if feed == nil {
-                        Divider()
-                        Button { settings = true } label: { menuLabel("设置", systemImage: "gearshape") }
-                    }
-                } label: {
-                    Image(systemName: done || !library.newestFirst
-                          ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                }.accessibilityLabel(feed == nil ? "筛选与设置" : "筛选和排序")
+                more
             }
         }
-        .confirmationDialog("将这个节目的所有单集标为已完播？", isPresented: $confirm, titleVisibility: .visible) {
-            Button("全部标为已完播") { if let feed { library.complete(feed) } }
+        .confirmationDialog("将「\(show?.title.displayText ?? "")」的所有单集标为已完播？", isPresented: $confirm, titleVisibility: .visible) {
+            Button("全部标为已完播") { if let show { library.complete(show) } }
+        }
+    }
+
+    private func row(_ episode: Episode) -> some View {
+        EpisodeRow(episode: episode, feed: feed?.id, onHome: feed == nil, search: search)
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if library.refreshing && library.feeds.isEmpty {
+            ProgressView("正在读取订阅…").frame(maxWidth: .infinity).padding(.top, 100)
+        } else if !search.isEmpty {
+            Placeholder(symbol: "magnifyingglass", title: "没有找到相关单集", detail: "试试其他关键词")
+        } else if done {
+            Placeholder(symbol: "clock", title: "还没有完播记录", detail: "听完的单集会显示在这里")
+        } else if hideFinished && !(show?.episodes ?? library.ordered).isEmpty {
+            VStack {
+                Placeholder(symbol: "checkmark.circle", title: "全部听完了", detail: "下拉刷新，看看有没有新单集")
+                Button("查看全部单集") { hideFinished = false }.buttonStyle(.bordered)
+            }
+        } else {
+            Placeholder(symbol: "headphones", title: "暂无单集", detail: "下拉刷新订阅")
+        }
+    }
+
+    private var order: some View {
+        Button { library.newestFirst.toggle() } label: {
+            menuLabel(library.newestFirst ? "最早在前" : "最新在前",
+                      systemImage: library.newestFirst ? "arrow.up" : "arrow.down")
+        }
+    }
+
+    @ViewBuilder private var more: some View {
+        if let show {
+            Menu {
+                Picker("单集", selection: $done) {
+                    Text("单集列表").tag(false)
+                    Text("最近完播").tag(true)
+                }
+                if !done { order }
+                Divider()
+                Button { confirm = true } label: { menuLabel("全部标为已完播", systemImage: "checkmark.circle") }
+                    .disabled(!show.episodes.contains { !library.finished($0) })
+            } label: {
+                Image(systemName: "ellipsis")
+            }.accessibilityLabel("筛选和排序")
+        } else {
+            SettingsMenu(title: "筛选与设置", settings: $settings) {
+                order
+                Divider()
+                AudioMixingToggle(inMenu: true)
+                if !library.finishedPins.isEmpty {
+                    Button { library.unpinFinished() } label: {
+                        menuLabel("取消已完播置顶", systemImage: "pin.slash")
+                    }
+                }
+            }
         }
     }
 }
@@ -437,6 +634,22 @@ struct EpisodeActions: View {
     @EnvironmentObject private var downloads: Downloads
     let episode: Episode
     var body: some View {
+        if library.canEnqueue(episode: episode) {
+            if library.current != nil {
+                Button { library.enqueue(episode, next: true) } label: {
+                    menuLabel("插播", systemImage: "text.insert")
+                }
+            }
+            Button { library.enqueue(episode, next: false) } label: {
+                menuLabel("添加到队列末尾", systemImage: "text.append")
+            }
+        }
+        Button { library.toggleFavorite(episode) } label: {
+            menuLabel(library.favorite(episode) ? "取消收藏" : "收藏",
+                      systemImage: library.favorite(episode) ? "heart.slash" : "heart")
+        }
+        PlaylistMenu(episode: episode)
+        Divider()
         Button {
             library.togglePin(episode)
         } label: {
@@ -476,7 +689,7 @@ private struct DownloadRing: View {
     }
 }
 
-private struct DownloadStatus: View {
+struct DownloadStatus: View {
     @EnvironmentObject private var downloads: Downloads
     let episode: Episode
     var body: some View {
@@ -484,6 +697,8 @@ private struct DownloadStatus: View {
             if item.ready {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(.secondary)
                     .accessibilityLabel("已下载")
+            } else if item.waitingToRetry {
+                Image(systemName: "clock.arrow.circlepath").accessibilityLabel(downloads.statusText(item))
             } else if item.error != nil {
                 Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
                     .accessibilityLabel("下载失败")
@@ -516,8 +731,8 @@ struct DownloadButton: View {
                 }.accessibilityLabel("取消下载")
             } else {
                 Button { library.download(episode) } label: {
-                    Image(systemName: item == nil ? "arrow.down.circle" : "exclamationmark.arrow.circlepath")
-                        .foregroundStyle(item == nil ? Color.secondary : .orange)
+                    Image(systemName: item == nil ? "arrow.down.circle" : "arrow.clockwise.circle")
+                        .foregroundStyle(item == nil ? Color.secondary : item?.waitingToRetry == true ? .podcast : .orange)
                 }.accessibilityLabel(item == nil ? "下载单集" : "重新下载")
             }
         }.font(.title3).frame(width: 40, height: 44).contentShape(Rectangle()).buttonStyle(.borderless)
@@ -532,16 +747,21 @@ private struct EpisodeRow: View {
     var feed: String?
     var offline = false
     var pinsOnly = false
-    var compact = false
+    var onHome = false
+    var favoritesOnly = false
+    var latest = false
+    var search = ""
     @Environment(\.dynamicTypeSize) private var typeSize
 
-    private var dense: Bool { compact && typeSize <= .xLarge }
+    private var dense: Bool { onHome && typeSize <= .xLarge }
 
     private var date: String {
         let day = Date(timeIntervalSince1970: episode.published / 1000)
-        if Calendar.current.isDateInToday(day) { return "今天" }
-        if Calendar.current.isDateInYesterday(day) { return "昨天" }
-        return day.formatted(.dateTime.month().day().locale(Locale(identifier: "zh_CN")))
+        let calendar = Calendar.current
+        if calendar.isDateInToday(day) { return "今天" }
+        if calendar.isDateInYesterday(day) { return "昨天" }
+        let format = Date.FormatStyle.dateTime.month().day().locale(Locale(identifier: "zh_CN"))
+        return day.formatted(calendar.isDate(day, equalTo: Date(), toGranularity: .year) ? format : format.year())
     }
 
     var body: some View {
@@ -549,43 +769,73 @@ private struct EpisodeRow: View {
         let finished = library.finished(episode)
         let elapsed = selected ? now.state.position : library.history.progress[episode.id]?.p ?? 0
         let duration = selected && now.state.duration > 0 ? now.state.duration : episode.duration
-        let remaining = elapsed > 0 && elapsed < duration && !finished
-        let time = remaining ? duration - elapsed : duration
+        let remaining = elapsed > 0 && elapsed < duration && (!finished || selected)
         let item = downloads.items[episode.id]
-        Button {
-            library.play(episode, feed: feed, offline: offline, pinsOnly: pinsOnly)
-        } label: {
-            HStack(alignment: .center, spacing: dense ? 10 : 13) {
-                Cover(episode: episode, radius: dense ? 6 : 8)
-                    .frame(width: dense ? 80 : 86, height: dense ? 66 : 86)
-                VStack(alignment: .leading, spacing: dense ? 5 : 6) {
-                    HStack(spacing: 7) {
-                        if compact && library.pinned(episode) {
-                            Image(systemName: "pin.fill").foregroundStyle(Color.podcast)
-                        }
-                        Text(episode.artist.displayText).lineLimit(1)
-                        if dense {
-                            durationLabel(time, remaining: remaining).fixedSize()
+        let size: CGFloat = dense ? 68 : 80
+        HStack(spacing: 8) {
+            Button {
+                if offline, let item, !item.ready {
+                    if item.error != nil { library.download(episode) }
+                } else {
+                    library.play(episode, feed: feed, offline: offline, pinsOnly: pinsOnly, latest: latest, search: search,
+                                 favoritesOnly: favoritesOnly)
+                }
+            } label: {
+                HStack(spacing: 12) {
+                    if !typeSize.isAccessibilitySize {
+                        Cover(episode: episode, radius: 9).frame(width: size, height: size)
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            if library.pinned(episode) {
+                                Image(systemName: "pin.fill").foregroundStyle(Color.podcast).accessibilityLabel("已置顶")
+                            }
+                            if library.favorite(episode) {
+                                Image(systemName: "heart.fill").foregroundStyle(.pink).accessibilityLabel("已收藏")
+                            }
+                            Text(episode.artist.displayText).lineLimit(1)
                             Spacer(minLength: 0)
+                            if episode.published > 0 && !offline { Text(date).fixedSize() }
+                            if offline, let item, item.ready { Text(fileSize(item.bytes)).fixedSize() }
+                        }.font(.caption).foregroundStyle(.secondary)
+                        Text(episode.title.displayText)
+                            .font(dense ? .subheadline.weight(.semibold) : .body.weight(.medium))
+                            .foregroundStyle(selected ? Color.podcast : finished ? Color.secondary : Color.primary)
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        HStack(spacing: 6) {
+                            if selected {
+                                PlaybackIndicator()
+                            } else if finished {
+                                Image(systemName: "checkmark.circle.fill")
+                                Text("已完播")
+                            }
+                            if remaining {
+                                ProgressView(value: elapsed, total: duration)
+                                    .frame(maxWidth: 42).accessibilityHidden(true)
+                            }
+                            if duration > 0 {
+                                Text(remaining ? "剩余 " + length(duration - elapsed) : length(duration))
+                            }
+                            if !offline || item?.ready == true { DownloadStatus(episode: episode) }
+                        }.font(.caption).foregroundStyle(.secondary)
+                        if offline, let item, !item.ready {
+                            Text(downloads.statusText(item))
+                                .font(.caption).foregroundStyle(item.error == nil || item.waitingToRetry ? Color.secondary : .orange)
+                            if let progress = downloads.progress[item.id] {
+                                ProgressView(value: progress).accessibilityHidden(true)
+                            }
                         }
-                        if episode.published > 0 && !offline { Text(date).fixedSize() }
-                        if offline, let item, item.ready { Text(fileSize(item.bytes)).fixedSize() }
-                    }.font(.caption).foregroundStyle(.secondary)
-                    Text(episode.title.displayText).font(.subheadline.weight(.semibold))
-                        .foregroundStyle(selected ? Color.podcast : Color.primary)
-                        .multilineTextAlignment(.leading).lineLimit(2)
-                    if !dense {
-                        durationLabel(time, remaining: remaining)
-                    }
-                    if offline, let item, !item.ready {
-                        Text(item.error ?? downloads.progress[item.id].map { "正在下载 \(Int($0 * 100))%" } ?? "等待下载")
-                            .font(.caption).foregroundStyle(item.error == nil ? Color.secondary : .orange).lineLimit(2)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityIdentifier("episode." + episode.id)
-        .padding(.vertical, dense ? 0 : 5)
-        .listRowInsets(dense ? EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16) : nil)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }.multilineTextAlignment(.leading).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityIdentifier("episode." + episode.id)
+                .disabled(offline && item?.ready != true && item?.error == nil)
+                .accessibilityHint(offline && item?.ready != true ? "重新下载" :
+                                    selected && now.state.playing ? "暂停播放" : finished ? "重新播放" : "播放单集")
+            if offline, let item, !item.ready {
+                DownloadButton(episode: episode)
+            }
+        }
+        .listRowInsets(EdgeInsets(top: dense ? 10 : 14, leading: 18, bottom: dense ? 10 : 14, trailing: 18))
         .contextMenu { EpisodeActions(episode: episode) }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if let item {
@@ -606,18 +856,46 @@ private struct EpisodeRow: View {
             Button { library.toggleDone(episode) } label: {
                 Label(finished ? "撤销完播" : "已完播", systemImage: finished ? "arrow.uturn.backward" : "checkmark")
             }.tint(.green)
+            if onHome {
+                if library.canEnqueue(episode: episode) {
+                    Button { library.enqueue(episode, next: true) } label: {
+                        Label("下一个播放", systemImage: "text.insert")
+                    }.tint(.podcast)
+                }
+            } else {
+                Button { library.toggleFavorite(episode) } label: {
+                    Label(library.favorite(episode) ? "取消收藏" : "收藏",
+                          systemImage: library.favorite(episode) ? "heart.slash.fill" : "heart.fill")
+                }.tint(.pink)
+            }
         }
     }
+}
 
-    private func durationLabel(_ time: Double, remaining: Bool) -> some View {
-        HStack(spacing: dense ? 5 : 8) {
-            if time > 0 {
-                let value = dense && time >= 3600 ? clockText(time) : length(time)
-                Text((remaining ? "剩余 " : "") + value)
-                    .font(.caption).foregroundStyle(.secondary)
+private struct ShowRow: View {
+    @EnvironmentObject private var library: Library
+    let feed: Feed
+    var body: some View {
+        let count = feed.episodes.lazy.filter { !library.finished($0) }.count
+        HStack(spacing: 14) {
+            if let episode = feed.latest { Cover(episode: episode).frame(width: 54, height: 54) }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(feed.title.displayText).font(.headline).lineLimit(2)
+                if let error = feed.err, !error.isEmpty {
+                    Label("更新失败", systemImage: "icloud.slash").font(.caption).foregroundStyle(.orange)
+                } else {
+                    Text(count == 0 && !feed.episodes.isEmpty ? "全部听完" : "共 \(feed.episodes.count) 集")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
             }
-            DownloadStatus(episode: episode)
-        }
+            Spacer(minLength: 0)
+            if count > 0 {
+                Text("\(count)").font(.subheadline.monospacedDigit().weight(.medium))
+                    .foregroundStyle(Color.podcast).padding(.horizontal, 9).padding(.vertical, 3)
+                    .background(Color.podcast.opacity(0.1), in: Capsule())
+                    .accessibilityLabel("\(count) 集未完播")
+            }
+        }.padding(.vertical, 4)
     }
 }
 
@@ -627,27 +905,23 @@ private struct Subscriptions: View {
     @State private var query = ""
     var body: some View {
         List {
-            ForEach(library.feeds.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }) { feed in
+            let shows = library.feeds.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+            if shows.isEmpty && !library.refreshing {
+                Placeholder(symbol: query.isEmpty ? "square.stack" : "magnifyingglass",
+                            title: query.isEmpty ? "暂无节目" : "没有找到节目",
+                            detail: query.isEmpty ? "下拉刷新订阅" : "试试其他关键词")
+                    .listRowSeparator(.hidden)
+            }
+            ForEach(shows) { feed in
                 NavigationLink {
                     EpisodesView(settings: $settings, feed: feed)
                 } label: {
-                    HStack(spacing: 14) {
-                        if let episode = feed.episodes.first { Cover(episode: episode, radius: 5).frame(width: 58, height: 58) }
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(feed.title.displayText).font(.headline)
-                            Text("\(feed.episodes.filter { !library.finished($0) }.count) 集未完播，共 \(feed.episodes.count) 集")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                    }.padding(.vertical, 4)
-                }
+                    ShowRow(feed: feed)
+                }.firstListRow(feed.id == shows.first?.id)
             }
-        }.listStyle(.plain).navigationTitle("节目")
+        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("节目")
             .searchable(text: $query, prompt: "搜索订阅")
             .refreshable { await library.refresh() }
-            .toolbar {
-                NavigationLink { Management() } label: { Image(systemName: "server.rack") }
-                    .accessibilityLabel("订阅管理")
-            }
     }
 }
 
@@ -662,21 +936,32 @@ private struct OfflineView: View {
         List {
             if downloads.items.isEmpty {
                 Placeholder(symbol: "arrow.down.circle", title: "还没有下载",
-                            detail: "在单集上向左滑动，轻点「下载」即可离线收听。").listRowSeparator(.hidden)
+                            detail: "在单集上向右滑动，轻点「下载」即可离线收听。").listRowSeparator(.hidden)
             }
             if !other.isEmpty {
-                Section("下载任务") {
-                    ForEach(other) { EpisodeRow(episode: $0.episode, offline: true) }
+                Section("下载任务 · \(other.count)") {
+                    ForEach(other) { item in
+                        EpisodeRow(episode: item.episode, offline: true).firstListRow(item.id == other.first?.id)
+                    }
                 }
             }
             if !ready.isEmpty {
                 Section("已下载 \(ready.count) 集，\(fileSize(downloads.total))") {
-                    ForEach(ready) { EpisodeRow(episode: $0.episode, offline: true) }
+                    ForEach(ready) { item in
+                        EpisodeRow(episode: item.episode, offline: true).firstListRow(item.id == ready.first?.id)
+                    }
                 }
             }
-        }.listStyle(.plain).navigationTitle("已下载")
+        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("已下载")
+            .refreshable { await library.refresh() }
             .toolbar {
                 Menu {
+                    let failed = other.filter { $0.error != nil }
+                    if !failed.isEmpty {
+                        Button { failed.forEach { library.download($0.episode) } } label: {
+                            menuLabel("重试 \(failed.count) 个下载", systemImage: "arrow.clockwise")
+                        }
+                    }
                     Button { settings = true } label: { menuLabel("下载设置", systemImage: "gearshape") }
                     Button(role: .destructive) { clear = true } label: {
                         destructiveLabel("移除所有下载")

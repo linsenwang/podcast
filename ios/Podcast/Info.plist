@@ -2,17 +2,6 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>CFBundleIcons</key>
-    <dict>
-        <key>CFBundlePrimaryIcon</key>
-        <dict>
-            <key>CFBundleIconFiles</key>
-            <array>
-                <string>AppIcon-120</string>
-                <string>AppIcon-180</string>
-            </array>
-        </dict>
-    </dict>
     <key>CFBundleDisplayName</key>
     <string>播客</string>
     <key>CFBundleExecutable</key>

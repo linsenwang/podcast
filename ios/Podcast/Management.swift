@@ -24,6 +24,7 @@ private struct Dashboard: Decodable {
 
 struct Management: View {
     @EnvironmentObject private var library: Library
+    @Environment(\.scenePhase) private var phase
     @State private var model: Dashboard?
     @State private var problem: String?
     @State private var result: String?
@@ -32,29 +33,27 @@ struct Management: View {
     @State private var confirm: String?
     @State private var filter = ""
     @State private var changed = false
+    @State private var requestID = 0
     private let path = "feeds/api/dashboard"
 
     var body: some View {
         List {
-            if let problem {
-                Label(problem, systemImage: "wifi.exclamationmark").foregroundStyle(.orange)
+            if query.isEmpty {
+                SettingsView(inline: true)
             }
-            if let result { Text(result).font(.subheadline).foregroundStyle(.secondary) }
+            if let problem {
+                Button { Task { await load() } } label: {
+                    HStack {
+                        Label(problem, systemImage: "wifi.exclamationmark").foregroundStyle(.orange)
+                        Spacer()
+                        Text("重试")
+                    }
+                }.disabled(sending)
+            }
+            if sending { ProgressView("正在提交…") }
+            else if let result { Text(result).font(.subheadline).foregroundStyle(.secondary) }
             if let model {
-                Section("服务器") {
-                    if model.Capacity > 0 {
-                        Text("可用空间 \(fileSize(model.Free)) / \(fileSize(model.Capacity))")
-                        ProgressView(value: Double(model.Capacity - model.Free), total: Double(model.Capacity))
-                    }
-                    Button("抓取全部订阅") { confirm = "refresh" }
-                    Button(model.Paused ? "恢复历史补下载" : "暂停历史补下载") {
-                        if model.Paused { send("resume") } else { confirm = "pause" }
-                    }
-                }.disabled(sending || problem != nil)
-                Section {
-                    jobs("任务队列", model.Tasks ?? [])
-                    jobs("最近任务", model.Recent ?? [])
-                }
+                if query.isEmpty { serverSections(model) }
                 Section {
                     Picker("筛选", selection: $filter) {
                         Text("全部").tag("")
@@ -65,26 +64,70 @@ struct Management: View {
                         Text("哔哩哔哩").tag("bilibili")
                         Text("YouTube").tag("youtube")
                     }
-                    ForEach(model.Channels.filter { matches($0, model.State[$0.ID]) }, id: \.ID) { channel in
+                    let channels = model.Channels.filter { matches($0, model.State[$0.ID]) }
+                    if channels.isEmpty { Text("没有符合条件的订阅源").foregroundStyle(.secondary) }
+                    ForEach(channels, id: \.ID) { channel in
                         row(channel, model.State[channel.ID])
                     }
                 } header: { Text("订阅源（\(model.Channels.count)）") }
             } else if problem == nil { ProgressView("正在读取订阅源…") }
         }
-        .navigationTitle("订阅管理").navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, prompt: "搜索名称或 ID")
+        .reservingMiniPlayer()
+        .navigationTitle("管理").navigationBarTitleDisplayMode(.large)
+        .searchable(text: $query, prompt: "搜索订阅源名称或 ID")
         .confirmationDialog(confirm == "pause" ? "暂停服务器的历史补下载？" : "请求抓取所有已启用的订阅源？",
                             isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
                             titleVisibility: .visible) {
             if let action = confirm { Button("确认") { send(action, action == "refresh" ? "*" : nil) } }
         }
-        .task {
+        .refreshable { if !sending { await load() } }
+        .task(id: result) {
+            guard result != nil else { return }
+            do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { return }
+            result = nil
+        }
+        .task(id: phase) {
+            guard phase == .active else { return }
             while !Task.isCancelled {
                 if !sending { await load() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
         .onDisappear { if changed { Task { await library.refresh(force: false) } } }
+    }
+
+    @ViewBuilder private func serverSections(_ model: Dashboard) -> some View {
+        Section {
+            HStack {
+                Label("抓取中", systemImage: "arrow.triangle.2.circlepath")
+                Spacer()
+                Text("\(model.State.values.filter(\.Busy).count)").monospacedDigit()
+                Divider().padding(.horizontal, 10)
+                Label("失败", systemImage: "exclamationmark.circle")
+                Spacer()
+                let failed = model.Channels.reduce(0) { $0 + $1.Failed }
+                Text("\(failed) 集").monospacedDigit()
+                    .foregroundStyle(failed == 0 ? Color.secondary : .orange)
+            }.font(.subheadline)
+            if model.Capacity > 0 {
+                Text("可用空间 \(fileSize(model.Free)) / \(fileSize(model.Capacity))")
+                ProgressView(value: Double(max(0, model.Capacity - model.Free)), total: Double(model.Capacity))
+                    .accessibilityLabel("已用空间")
+            }
+        } header: { Text("爬取管理").font(.headline).foregroundStyle(.primary) }
+        Section {
+            Button { confirm = "refresh" } label: { Label("抓取全部订阅", systemImage: "arrow.clockwise") }
+            Button {
+                if model.Paused { send("resume") } else { confirm = "pause" }
+            } label: {
+                Label(model.Paused ? "恢复历史补下载" : "暂停历史补下载",
+                      systemImage: model.Paused ? "play.circle" : "pause.circle")
+            }
+        }.disabled(sending || problem != nil)
+        Section {
+            jobs("任务队列", model.Tasks ?? [])
+            jobs("最近任务", model.Recent ?? [])
+        }
     }
 
     private func matches(_ channel: Dashboard.Channel, _ state: Dashboard.Status?) -> Bool {
@@ -131,24 +174,33 @@ struct Management: View {
     }
 
     private func load() async {
+        requestID += 1
+        let id = requestID
         do {
-            model = try JSONDecoder().decode(Dashboard.self, from: await Server.data(path))
+            let dashboard = try JSONDecoder().decode(Dashboard.self, from: await Server.data(path))
+            guard id == requestID, !Task.isCancelled else { return }
+            model = dashboard
             problem = nil
-        } catch { if !Task.isCancelled { problem = "无法获取管理数据，正在重试" } }
+        } catch {
+            if id == requestID && !Task.isCancelled { problem = "无法获取管理数据，将自动重试" }
+        }
     }
 
     private func send(_ action: String, _ feed: String? = nil) {
         guard !sending else { return }
         sending = true
+        result = nil
         Task {
             do {
                 var command = ["Action": action]
                 command["Feed"] = feed
                 _ = try await Server.data(path, body: JSONEncoder().encode(command), method: "POST")
                 changed = true
+                await load()
                 result = "请求已提交，请查看任务状态"
-            } catch { result = "请求未确认，请检查服务器状态" }
-            await load()
+            } catch {
+                result = "请求未确认，请检查服务器状态"
+            }
             sending = false
         }
     }

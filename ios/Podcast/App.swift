@@ -5,25 +5,26 @@ import BackgroundTasks
 @main
 struct PodcastApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var playlists = Playlists()
     private var library: Library { delegate.library }
     @Environment(\.scenePhase) private var phase
     @AppStorage("appearance") private var appearance = "auto"
 
     init() {
-        UserDefaults.standard.register(defaults: ["downloadLatest": true, "latestCount": 1, "keepFinishedHours": 24])
-        // 迷你播放器的渐变延伸到标签栏下方，长列表和短列表共用同一背景。
-        let appearance = UITabBarAppearance()
-        appearance.configureWithTransparentBackground()
-        appearance.shadowColor = .clear
-        let tabBar = UITabBar.appearance()
-        tabBar.standardAppearance = appearance
-        tabBar.scrollEdgeAppearance = appearance
+        UserDefaults.standard.register(defaults: ["downloadLatest": true, "latestCount": 1, "keepFinishedHours": 24, "unpinDays": 3])
+        // 由列表底部的同一层材质覆盖迷你播放器和标签栏，避免系统再叠加一层分隔线和模糊。
+        let tabAppearance = UITabBarAppearance()
+        tabAppearance.configureWithTransparentBackground()
+        tabAppearance.shadowColor = .clear
+        UITabBar.appearance().standardAppearance = tabAppearance
+        UITabBar.appearance().scrollEdgeAppearance = tabAppearance
     }
 
     var body: some Scene {
         WindowGroup {
             LibraryView()
                 .environmentObject(library)
+                .environmentObject(playlists)
                 .environmentObject(library.now)
                 .environmentObject(library.downloads)
                 .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
@@ -74,7 +75,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                     return
                 }
                 LatestRefresh.schedule(enabled: true)
-                library.cleanFinishedDownloads()
+                library.cleanFinishedItems()
                 if library.downloadLatest {
                     warmPodcastRoute()
                     await library.refresh(force: false)
