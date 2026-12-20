@@ -22,12 +22,46 @@ extension Episode {
     }
 }
 
-struct Feed: Identifiable, Codable {
+struct Feed: Identifiable, Codable, Equatable {
     let id: String
     let title: String
     let episodes: [Episode]
     let err: String?
-    var latest: Episode? { episodes.max { $0.published < $1.published } }
+    // 目录载入时已按发布时间降序排列。
+    var latest: Episode? { episodes.first }
+
+    func newestFirst() -> Feed {
+        Feed(id: id, title: title, episodes: episodes.sorted { $0.published > $1.published }, err: err)
+    }
+}
+
+// 随目录在后台构建，播放进度、刷新状态和切换标签都不改变这些索引。
+private struct CatalogIndex {
+    let feeds: [Feed]
+    let byFeed: [String: Feed]
+    let byID: [String: Episode]
+    let newest: [Episode]
+    let oldest: [Episode]
+    let newestShows: [Feed]
+    let oldestShows: [Feed]
+    let notice: String?
+
+    init(_ feeds: [Feed] = []) {
+        self.feeds = feeds
+        byFeed = Dictionary(uniqueKeysWithValues: feeds.map { ($0.id, $0) })
+        let episodes = feeds.flatMap(\.episodes)
+        byID = Dictionary(episodes.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        newest = episodes.sorted { $0.published > $1.published }
+        oldest = episodes.sorted { $0.published < $1.published }
+        // 同日同一时间的节目在两个方向上都按标题排。
+        let shows = feeds.filter { $0.latest != nil }.sorted {
+            $0.title.localizedStandardCompare($1.title) == .orderedAscending
+        }
+        newestShows = shows.sorted { ($0.latest?.published ?? 0) > ($1.latest?.published ?? 0) }
+        oldestShows = shows.sorted { ($0.latest?.published ?? 0) < ($1.latest?.published ?? 0) }
+        let failures = feeds.lazy.filter { !($0.err ?? "").isEmpty }.count
+        notice = failures > 0 ? "\(failures) 个订阅更新失败，已保留上次内容" : nil
+    }
 }
 
 private enum Catalog {
@@ -48,8 +82,9 @@ private enum Catalog {
     static let path = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("feeds.json")
 
-    static func cached() async -> [Feed] {
-        (try? JSONDecoder().decode([Feed].self, from: Data(contentsOf: path))) ?? []
+    static func cached() async -> CatalogIndex {
+        let feeds = (try? JSONDecoder().decode([Feed].self, from: Data(contentsOf: path))) ?? []
+        return CatalogIndex(feeds.map { $0.newestFirst() })
     }
 
     static func artwork(_ value: String?) -> URL? {
@@ -65,7 +100,7 @@ private enum Catalog {
         return thumb?.url
     }
 
-    static func load(force: Bool, previous: [Feed]) async throws -> [Feed] {
+    static func load(force: Bool, previous: CatalogIndex) async throws -> CatalogIndex? {
         let data = try await Server.data("api/feeds.json" + (force ? "?refresh=1" : ""), timeout: 45)
         let bundle = try JSONDecoder().decode(Bundle.self, from: data)
         var ids = Set<String>()
@@ -82,12 +117,14 @@ private enum Catalog {
                                       published: item.p ?? 0, position: 0)
                 if episode.isPlayable && keys.insert(id).inserted { episodes.append(episode) }
             }
-            if episodes.isEmpty { episodes = previous.first { $0.id == source.id }?.episodes ?? [] }
+            if episodes.isEmpty { episodes = previous.byFeed[source.id]?.episodes ?? [] }
+            else { episodes.sort { $0.published > $1.published } }
             feeds.append(Feed(id: source.id, title: title, episodes: episodes, err: source.err))
         }
         guard !feeds.isEmpty else { throw URLError(.cannotParseResponse) }
+        guard feeds != previous.feeds else { return nil }
         try JSONEncoder().encode(feeds).write(to: path, options: .atomic)
-        return feeds
+        return CatalogIndex(feeds)
     }
 }
 
@@ -104,9 +141,18 @@ final class Library: ObservableObject {
     let now: NowPlaying
     let downloads = Downloads.shared
     private(set) var pinnedEpisodes: [Episode] = []
-    @Published private(set) var feeds: [Feed] = []
+    private var catalog = CatalogIndex()
+    var feeds: [Feed] { catalog.feeds }
+    func feed(id: String) -> Feed? { catalog.byFeed[id] }
+    func shows(oldest: Bool) -> [Feed] { oldest ? catalog.oldestShows : catalog.newestShows }
+    func latestVersion(of episode: Episode) -> Episode { catalog.byID[episode.id] ?? episode }
     @Published private(set) var ordered: [Episode] = []
-    @Published private(set) var refreshing = false
+    // 正常下拉的进度由 refreshable 自己显示。只有空列表和错误提示需要跟随状态刷新。
+    private(set) var refreshing = false {
+        willSet {
+            if feeds.isEmpty || notice != nil || syncError { objectWillChange.send() }
+        }
+    }
     @Published private(set) var notice: String?
     @Published private var pullFailed = false
     @Published private var pushFailed = false
@@ -117,7 +163,6 @@ final class Library: ObservableObject {
             reorder()
         }
     }
-    @Published var expanded = false
     @Published private(set) var current: Episode?
     struct CompletionUndo {
         let feedID: String
@@ -193,9 +238,10 @@ final class Library: ObservableObject {
             return episode.remote(pinned: self.pinned(episode))
         }
         downloads.onReady = { [weak self] id in
-            self?.player.preferDownload(for: id)
-            self?.updateQueue()
-            self?.cleanFinishedItems()
+            guard let self else { return }
+            self.player.preferDownload(for: id)
+            if self.offlineQueue { self.updateQueue() }
+            if self.history.progress[id]?.finished == true { self.cleanFinishedItems() }
         }
         player.onChange = { [weak self] in self?.receivePlayback() }
         pinnedQueue = defaults.bool(forKey: "pinnedQueue") || defaults.bool(forKey: "savedQueue")
@@ -234,7 +280,7 @@ final class Library: ObservableObject {
         lastRefresh = Date()
         defer { refreshing = false }
         if !loaded {
-            feeds = await Catalog.cached()
+            catalog = await Catalog.cached()
             loaded = true
             reorder()
             // 旧版本可能把已完播的单集留在播放器里。
@@ -244,11 +290,12 @@ final class Library: ObservableObject {
         }
         async let sync: Void = pull()
         do {
-            feeds = try await Catalog.load(force: force, previous: feeds)
-            downloads.retryPending(feeds: feeds, immediately: force)
-            let count = feeds.filter { !($0.err ?? "").isEmpty }.count
-            notice = count > 0 ? "\(count) 个订阅更新失败，已保留上次内容" : nil
-            reorder()
+            if let updated = try await Catalog.load(force: force, previous: catalog) {
+                catalog = updated
+                reorder()
+            }
+            downloads.retryPending(episodes: catalog.byID, immediately: force)
+            if notice != catalog.notice { notice = catalog.notice }
         } catch {
             notice = feeds.isEmpty ? "无法读取订阅，请检查网络连接" : "无法更新订阅，正在显示本地列表"
             lastRefresh = .distantPast
@@ -264,7 +311,7 @@ final class Library: ObservableObject {
         guard downloadLatest else { return }
         let removed = Set(defaults.stringArray(forKey: "podcast.removedDownloads") ?? [])
         for feed in feeds {
-            let latest = feed.episodes.sorted { $0.published > $1.published }.prefix(latestCount)
+            let latest = feed.episodes.prefix(max(0, latestCount))
             for episode in latest where !finished(episode) && !removed.contains(episode.id)
                 && downloads.items[episode.id] == nil {
                 download(episode, automatic: true)
@@ -293,6 +340,7 @@ final class Library: ObservableObject {
             }
             if changed { commit(); reorder() }
         }
+        var expired: [Download] = []
         for item in downloads.items.values where keepFinishedHours > 0 && item.ready {
             guard let record = history.progress[item.id], record.finished,
                   let milliseconds = record.c ?? record.u, milliseconds > 0 else { continue }
@@ -301,11 +349,12 @@ final class Library: ObservableObject {
             let deadline = max(completed, item.created).addingTimeInterval(Double(keepFinishedHours) * 3600)
             if deadline <= nowDate {
                 if now.state.id == item.id && (now.state.playing || now.state.buffering) { continue }
-                removeDownload(item)
+                expired.append(item)
             } else {
                 next = min(next ?? deadline, deadline)
             }
         }
+        if !expired.isEmpty { removeDownloads(expired, manual: false) }
         if let next {
             let delay = min(next.timeIntervalSince(nowDate), 86400)
             cleanupTask = Task { [weak self] in
@@ -320,23 +369,29 @@ final class Library: ObservableObject {
         do {
             var seen = defaults.dictionary(forKey: "podcast.native.seen") as? [String: String] ?? [:]
             if defaults.data(forKey: Self.historyKey) == nil { seen = [:] }
-            try await Server.pull(seen: seen, device: history.device ?? "") { [self] batch, stamps in
+            try await Server.pull(seen: seen, device: history.device ?? "") { [self] batch, version, stamps in
                 let previous = current.flatMap { history.progress[$0.id] }
-                history.merge(batch)
-                clock = max(clock, batch.maxVersion)
-                save()
+                let changes = history.merge(batch)
+                clock = max(clock, version)
+                if changes.any { save() }
                 seen.merge(stamps) { _, new in new }
                 defaults.set(seen, forKey: "podcast.native.seen")
-                player.setSpeed(history.playback.speed)
-                reorder()
+                guard changes.any else { return }
+                if changes.settings { player.setSpeed(history.playback.speed) }
+                if changes.pins { reorder() }
+                else {
+                    if changes.completion { invalidateCompletion() }
+                    if changes.progress { updateQueue() }
+                    objectWillChange.send()
+                }
                 if let id = now.state.id, let record = history.progress[id],
                    record.rank > (previous?.rank ?? (-1, "")) {
                     if record.finished && previous?.finished != true { player.advance() }
                     else if !record.finished { player.restorePosition(record.p ?? 0) }
                 }
             }
-            pullFailed = false
-        } catch { if !Task.isCancelled { pullFailed = true } }
+            if pullFailed { pullFailed = false }
+        } catch { if !Task.isCancelled && !pullFailed { pullFailed = true } }
         if defaults.bool(forKey: "podcast.native.dirty") { schedulePush(after: 1) }
     }
 
@@ -374,25 +429,72 @@ final class Library: ObservableObject {
     func pinned(_ episode: Episode) -> Bool { history.pins?[episode.id]?.on == 1 }
     func finished(_ episode: Episode) -> Bool { history.progress[episode.id]?.finished == true }
 
-    private func reorder() {
-        let pins = history.pins?.filter { $0.value.on == 1 } ?? [:]
-        var episodes = feeds.flatMap(\.episodes)
-        // 源站下架后仍可通过本地保存的单集信息访问置顶和下载。
-        let known = Set(episodes.map(\.id))
-        episodes += pinnedEpisodes.filter { pins[$0.id] != nil && !known.contains($0.id) }
-        let sorted = episodes.sorted { a, b in
-            let x = pins[a.id]?.rank, y = pins[b.id]?.rank
-            if let x, let y { return x == y ? a.id < b.id : x < y }
-            if x != nil || y != nil { return x != nil }
-            return newestFirst ? a.published > b.published : a.published < b.published
+    private struct EpisodeFilter: Hashable {
+        let feed: String?
+        let hideFinished: Bool
+        let done: Bool
+    }
+    private var lists: [EpisodeFilter: [Episode]] = [:]
+    private var remaining: [String: Int] = [:]
+    private var latestCache: [Episode]?
+
+    private func invalidateCompletion() {
+        lists.removeAll()
+        remaining.removeAll()
+    }
+
+    func unfinishedCount(_ feed: Feed) -> Int {
+        if let count = remaining[feed.id] { return count }
+        let count = feed.episodes.lazy.filter { !self.finished($0) }.count
+        remaining[feed.id] = count
+        return count
+    }
+
+    func episodes(feed: String?, hideFinished: Bool, done: Bool) -> [Episode] {
+        if feed == nil && !hideFinished && !done { return ordered }
+        let key = EpisodeFilter(feed: feed, hideFinished: hideFinished, done: done)
+        if let cached = lists[key] { return cached }
+        var result: [Episode]
+        if let feed {
+            let pins = pinnedEpisodes.filter { $0.feed == feed }
+            let episodes = catalog.byFeed[feed]?.episodes ?? []
+            let base = newestFirst ? episodes : episodes.sorted { $0.published < $1.published }
+            result = pins.isEmpty ? base : pins + base.filter { !pinned($0) }
+        } else {
+            result = ordered
         }
-        pinnedEpisodes = Array(sorted.prefix { pins[$0.id] != nil })
-        defaults.set(try? JSONEncoder().encode(pinnedEpisodes), forKey: "podcast.pinnedEpisodes")
-        ordered = sorted
+        if done || hideFinished { result = result.filter { finished($0) == done } }
+        if done {
+            let records = history.progress
+            result.sort { (records[$0.id]?.c ?? 0) > (records[$1.id]?.c ?? 0) }
+        }
+        lists[key] = result
+        return result
+    }
+
+    private func reorder() {
+        // 只排置顶的小集合，保留已下架节目的本地快照。
+        let pins = history.pins ?? [:]
+        let saved = Dictionary(pinnedEpisodes.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+        let active = pins.compactMap { id, record in
+            record.on == 1 ? catalog.byID[id] ?? saved[id] : nil
+        }.sorted { a, b in
+            let x = pins[a.id]?.rank, y = pins[b.id]?.rank
+            guard let x, let y, x != y else { return a.id < b.id }
+            return x < y
+        }
+        pinnedEpisodes = active
+        defaults.set(try? JSONEncoder().encode(active), forKey: "podcast.pinnedEpisodes")
+        invalidateCompletion()
+        latestCache = nil
+        let base = newestFirst ? catalog.newest : catalog.oldest
+        ordered = active.isEmpty ? base : active + base.filter { pins[$0.id]?.on != 1 }
         if !favorites.isEmpty {
-            let current = Dictionary(uniqueKeysWithValues: sorted.filter(favorite).map { ($0.id, $0) })
-            favorites = favorites.map { current[$0.id] ?? $0 }
-            defaults.set(try? JSONEncoder().encode(favorites), forKey: "podcast.favorites")
+            let updated = favorites.map(latestVersion)
+            if updated != favorites {
+                favorites = updated
+                defaults.set(try? JSONEncoder().encode(updated), forKey: "podcast.favorites")
+            }
         }
         updateQueue()
     }
@@ -438,10 +540,10 @@ final class Library: ObservableObject {
         cleanFinishedItems()
     }
 
-    var finishedPins: [Episode] { pinnedEpisodes.filter(finished) }
+    var hasFinishedPins: Bool { pinnedEpisodes.contains(where: finished) }
 
     func unpinFinished() {
-        let episodes = finishedPins
+        let episodes = pinnedEpisodes.filter(finished)
         guard !episodes.isEmpty else { return }
         for episode in episodes where pinned(episode) {
             history.pin(episode.id, version: nextVersion())
@@ -451,6 +553,7 @@ final class Library: ObservableObject {
     }
 
     func toggleDone(_ episode: Episode) {
+        invalidateCompletion()
         dismissUndo()
         let done = !finished(episode)
         let at = episode.id == current?.id ? now.state.position : history.progress[episode.id]?.p ?? 0
@@ -463,6 +566,7 @@ final class Library: ObservableObject {
     }
 
     func complete(_ feed: Feed) {
+        invalidateCompletion()
         var previous = [String: (record: ListeningRecord, rank: (Int, String))]()
         for episode in feed.episodes where !finished(episode) {
             let old = history.progress[episode.id] ?? ListeningRecord()
@@ -490,6 +594,7 @@ final class Library: ObservableObject {
     }
 
     func undoComplete() {
+        invalidateCompletion()
         guard let undo else { return }
         dismissUndo()
         guard undo.expires > Date() else { return }
@@ -514,8 +619,10 @@ final class Library: ObservableObject {
         let paused = now.state.playing && !state.playing
         now.state = state
         for entry in state.progress {
+            let wasFinished = history.progress[entry.id]?.finished == true
             history.update(entry.id, position: entry.position, duration: entry.duration,
                            finished: entry.finished || history.progress[entry.id]?.f == 1, version: nextVersion())
+            if wasFinished != history.progress[entry.id]?.finished { invalidateCompletion() }
         }
         if let last = state.progress.last {
             commit(delay: paused || changed || last.finished ? 1 : 20)
@@ -524,7 +631,6 @@ final class Library: ObservableObject {
         if changed {
             current = state.episode
             selected(state.id)
-            if current == nil { expanded = false }
             updateQueue()
         }
         // 与网页端共用 98% 完播规则。自然结束已切到下一集，旧书签不能再次切集。
@@ -587,29 +693,41 @@ final class Library: ObservableObject {
     func download(_ episode: Episode, automatic: Bool = false) {
         // 任务可能来自旧订阅缓存；手动重试时使用同一单集最新的音频地址。
         let source = downloads.items[episode.id]?.error != nil
-            ? ordered.first { $0.id == episode.id } ?? episode : episode
+            ? latestVersion(of: episode) : episode
         downloads.start(source, pinned: pinned(source), automatic: automatic)
     }
 
     func remove(_ item: Download) {
-        removeDownload(item)
-        guard downloads.items[item.id] == nil else { return }
-        let key = "podcast.removedDownloads"
-        var removed = Set(defaults.stringArray(forKey: key) ?? [])
-        removed.insert(item.id)
-        defaults.set(Array(removed), forKey: key)
+        removeDownloads([item])
     }
 
-    private func removeDownload(_ item: Download) {
-        downloads.remove(item)
-        if item.ready && downloads.items[item.id] == nil {
-            if offlineQueue && current?.id == item.id { player.clear() }
-            else { player.downloadRemoved(for: item.id) }
-            updateQueue()
+    func removeDownloads(_ items: [Download], manual: Bool = true) {
+        var removed = Set<String>()
+        for item in items {
+            downloads.remove(item)
+            guard downloads.items[item.id] == nil else { continue }
+            removed.insert(item.id)
+            if item.ready && current?.id == item.id {
+                if offlineQueue { player.clear() }
+                else { player.downloadRemoved(for: item.id) }
+            }
+        }
+        guard !removed.isEmpty else { return }
+        if offlineQueue { updateQueue() }
+        if manual {
+            let key = "podcast.removedDownloads"
+            removed.formUnion(defaults.stringArray(forKey: key) ?? [])
+            defaults.set(Array(removed), forKey: key)
         }
     }
 
-    var latestEpisodes: [Episode] { ordered.sorted { $0.published > $1.published } }
+    var latestEpisodes: [Episode] {
+        guard !pinnedEpisodes.isEmpty else { return catalog.newest }
+        if let latestCache { return latestCache }
+        let result = ordered.sorted { $0.published > $1.published }
+        latestCache = result
+        return result
+    }
 
     // 手动安排的单集优先，播完再回到原列表。插播不能改变原列表的起点。
     private struct QueuePlan: Codable {
@@ -718,7 +836,7 @@ final class Library: ObservableObject {
 
     private func updateQueue() {
         guard let id = current?.id else {
-            upcoming = []
+            if !upcoming.isEmpty { upcoming = [] }
             manualCount = 0
             return
         }
@@ -731,17 +849,17 @@ final class Library: ObservableObject {
         manualCount = result.count
         if !plan.stopAfterManual && result.count < 20 {
             let source: [Episode]
-            if offlineQueue { source = downloads.ordered.filter(\.ready).map(\.episode) }
+            if offlineQueue { source = downloads.sections.ready.map(\.episode) }
             else if pinnedQueue { source = pinnedEpisodes }
             else if favoritesQueue { source = favorites }
             else if latestQueue { source = latestEpisodes }
+            else if let queueFeed { source = episodes(feed: queueFeed, hideFinished: false, done: false) }
             else { source = ordered }
             if let index = source.firstIndex(where: { $0.id == (plan.anchor ?? id) }) {
                 var seen = plan.excluded.union(result.map(\.id))
                 seen.insert(id)
                 for episode in source.dropFirst(index + 1) {
                     guard !seen.contains(episode.id), !finished(episode),
-                          queueFeed == nil || episode.feed == queueFeed,
                           queueSearch.isEmpty || episode.title.localizedCaseInsensitiveContains(queueSearch) else { continue }
                     result.append(episode)
                     if result.count >= 20 { break }

@@ -28,6 +28,12 @@ struct Download: Codable, Identifiable {
     }
 }
 
+// 传输百分比只通知正在显示进度的控件。
+@MainActor
+final class DownloadProgress: ObservableObject {
+    @Published fileprivate(set) var values: [String: Double] = [:]
+}
+
 @MainActor
 final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDownloadDelegate {
     static let shared = Downloads()
@@ -35,7 +41,11 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
         .appendingPathComponent("Offline", isDirectory: true)
 
     @Published private(set) var items: [String: Download] = [:]
-    @Published private(set) var progress: [String: Double] = [:]
+    let progress = DownloadProgress()
+    private var episodeByTask: [String: String] = [:]
+    private(set) var total: Int64 = 0
+    private(set) var readyCount = 0
+    private var cachedSections: (ready: [Download], other: [Download])?
     @Published var message: String?
     var onReady: ((String) -> Void)?
     private var tasks: [UUID: URLSessionDownloadTask] = [:]
@@ -98,7 +108,7 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
                     item.retryAt = Date()
                     try? item.save()
                 }
-                items[item.id] = item
+                store(item)
             }
         } catch { message = "无法读取下载目录，\(error.localizedDescription)" }
 
@@ -135,8 +145,31 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
         }
     }
 
-    var ordered: [Download] { items.values.sorted { $0.created > $1.created } }
-    var total: Int64 { items.values.reduce(0) { $0 + $1.bytes } }
+    private func store(_ item: Download?, removing id: String? = nil) {
+        guard let key = item?.id ?? id else { return }
+        if let old = items[key] {
+            episodeByTask[old.taskID] = nil
+            total -= old.bytes
+            if old.ready { readyCount -= 1 }
+        }
+        if let item {
+            total += item.bytes
+            if item.ready { readyCount += 1 }
+            else { episodeByTask[item.taskID] = key }
+        }
+        cachedSections = nil
+        items[key] = item
+    }
+
+    var sections: (ready: [Download], other: [Download]) {
+        if let cachedSections { return cachedSections }
+        var ready = [Download](), other = [Download]()
+        for item in items.values.sorted(by: { $0.created > $1.created }) {
+            if item.ready { ready.append(item) } else { other.append(item) }
+        }
+        cachedSections = (ready, other)
+        return (ready, other)
+    }
 
     func statusText(_ item: Download) -> String {
         if item.ready { return "已下载" }
@@ -146,7 +179,7 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
             return (item.attempt ?? 0) < delays.count ? "下载中断，将自动重试" : "下载中断，联网或刷新后重试"
         }
         if let error = item.error { return error }
-        if let fraction = progress[item.id] { return "正在下载 \(Int(fraction * 100))%" }
+        if let fraction = progress.values[item.id] { return "正在下载 \(Int(fraction * 100))%" }
         if let path, path.status != .satisfied { return "等待网络恢复" }
         if let path, item.automatic != false && (path.isExpensive || path.isConstrained) {
             return "等待可用的无线局域网"
@@ -183,7 +216,7 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
             message = "无法保存下载任务，\(error.localizedDescription)"
             return
         }
-        items[item.id] = item
+        store(item)
         let automatic = item.automatic ?? true
         var request = URLRequest(url: item.episode.remote(pinned: item.pinned ?? false),
                                  cachePolicy: .reloadIgnoringLocalCacheData)
@@ -204,8 +237,8 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
             if files.fileExists(atPath: item.folder.path) { try files.removeItem(at: item.folder) }
             retries.removeValue(forKey: item.token)?.cancel()
             tasks.removeValue(forKey: item.token)?.cancel()
-            items[item.id] = nil
-            progress[item.id] = nil
+            store(nil, removing: item.id)
+            progress.values[item.id] = nil
         } catch { message = "无法删除下载，\(error.localizedDescription)" }
     }
 
@@ -215,14 +248,14 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
 
     // 目录在自动重试间保持不变，后台任务标识按尝试次数区分。
     private func match(_ task: URLSessionTask, active: Bool = false) -> Download? {
-        guard let id = task.taskDescription,
-              var item = items.values.first(where: { !$0.ready && $0.taskID == id }) else { return nil }
+        guard let id = task.taskDescription, let key = episodeByTask[id],
+              var item = items[key], item.taskID == id, !item.ready else { return nil }
         // 后台会话恢复时，系统仍在传输的任务优先于磁盘上的旧错误。
         if active && item.waitingToRetry {
             retries.removeValue(forKey: item.token)?.cancel()
             item.retryAt = nil
             item.error = nil
-            items[item.id] = item
+            store(item)
             try? item.save()
         }
         return item.error == nil ? item : nil
@@ -237,8 +270,8 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
         failed.retryAt = transient ? Date(timeIntervalSinceNow: index < delays.count ? delays[index] : 300) : nil
         try? files.removeItem(at: item.file)
         try? failed.save()
-        items[item.id] = failed
-        progress[item.id] = nil
+        store(failed)
+        progress.values[item.id] = nil
         tasks[item.token] = nil
         if transient { scheduleRetry(failed) }
     }
@@ -255,13 +288,13 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
     }
 
     // 快速重试耗尽后只随网络恢复、前台唤醒或成功刷新再次尝试。
-    func retryPending(feeds: [Feed] = [], immediately: Bool = false) {
+    func retryPending(episodes: [String: Episode] = [:], immediately: Bool = false) {
         guard restored else { return }
         for var item in items.values where item.waitingToRetry && !validating.contains(item.token) {
-            if let episode = feeds.first(where: { $0.id == item.episode.feed })?.episodes.first(where: { $0.id == item.id }),
+            if let episode = episodes[item.id],
                episode.url != item.episode.url {
                 item.episode = episode
-                items[item.id] = item
+                store(item)
                 try? item.save()
             }
             if let deadline = item.retryAt, immediately || deadline <= Date() { retry(item) }
@@ -285,7 +318,7 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
                     totalBytesWritten written: Int64, totalBytesExpectedToWrite expected: Int64) {
         guard expected > 0, let item = match(downloadTask, active: true) else { return }
         let value = min(1, Double(written) / Double(expected))
-        if value - (progress[item.id] ?? -1) >= 0.01 { progress[item.id] = value }
+        if value - (progress.values[item.id] ?? -1) >= 0.01 { progress.values[item.id] = value }
     }
 
     func urlSession(_ session: URLSession, downloadTask task: URLSessionDownloadTask,
@@ -310,7 +343,7 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
 
     private func validate(_ item: Download) {
         guard validating.insert(item.token).inserted else { return }
-        progress[item.id] = nil
+        progress.values[item.id] = nil
         Task {
             defer {
                 validating.remove(item.token)
@@ -332,9 +365,9 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
                 ready.error = nil
                 ready.retryAt = nil
                 try ready.save()
-                items[item.id] = ready
+                store(ready)
                 tasks[item.token] = nil
-                progress[item.id] = nil
+                progress.values[item.id] = nil
                 onReady?(item.id)
             } catch {
                 fail(item, (error as NSError).domain == AVFoundationErrorDomain

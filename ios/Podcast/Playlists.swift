@@ -262,9 +262,8 @@ private struct PlaylistDetail: View {
     }
 
     private func play(_ list: Playlist, from episode: Episode) {
-        let latest = Dictionary(uniqueKeysWithValues: library.ordered.map { ($0.id, $0) })
-        let episodes = list.episodes.map { latest[$0.id] ?? $0 }
-        library.playPlaylist(episodes, startingAt: latest[episode.id] ?? episode)
+        let episodes = list.episodes.map(library.latestVersion)
+        library.playPlaylist(episodes, startingAt: library.latestVersion(of: episode))
     }
 }
 
@@ -289,7 +288,7 @@ private struct PlaylistPicker: View {
                 if matches.isEmpty {
                     Text(text.isEmpty ? "暂无可添加的单集" : "没有符合条件的单集").foregroundStyle(.secondary)
                 }
-                ForEach(matches) { episode in
+                PagedRows(items: matches[...]) { episode in
                     let active = chosen.contains(episode.id)
                     Button {
                         if active { selected.removeAll { $0.id == episode.id } }
@@ -300,9 +299,9 @@ private struct PlaylistPicker: View {
                             Image(systemName: active ? "checkmark.circle.fill" : "circle")
                                 .font(.title2).foregroundStyle(active ? Color.podcast : .secondary)
                         }
-                    }.buttonStyle(.plain).firstListRow(episode.id == matches.first?.id)
+                    }.buttonStyle(.plain)
                     .accessibilityAddTraits(active ? .isSelected : [])
-                }
+                }.id(text)
             }
             .listStyle(.plain)
             .searchable(text: $query, prompt: "搜索节目或单集")

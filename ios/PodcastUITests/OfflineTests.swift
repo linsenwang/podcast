@@ -198,6 +198,45 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
+    func testPagingAndSharedMiniPlayer() throws {
+        continueAfterFailure = false
+        let feed = UUID().uuidString
+        let items = (0..<55).map { n in
+            #"{"g":"\#(n)","t":"海边散步第\#(n)集","d":60,"p":\#(1000-n),"u":"sample.wav"}"#
+        }
+        let catalog = Data("""
+          {"feeds":[{"id":"\(feed)","title":"海边散步","episodes":[\(items.joined(separator: ","))]}]}
+          """.utf8)
+        let listener = try server(catalog: catalog)
+        defer { listener.cancel() }
+        let app = XCUIApplication()
+        app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-downloadLatest", "NO", "-oldestFirst", "NO"]
+        app.launch()
+        let first = app.buttons["episode.\(feed)/0"]
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        first.tap()
+        app.buttons["暂停"].tap()
+        let player = app.buttons["展开播放器，海边散步第0集"]
+        let frame = player.frame
+        for tab in ["资料库", "管理", "首页"] {
+            app.tabBars.buttons[tab].tap()
+            XCTAssertTrue(player.isHittable)
+            XCTAssertEqual(player.frame, frame)
+        }
+        let last = app.buttons["episode.\(feed)/54"]
+        XCTAssertFalse(last.exists)
+        for _ in 0..<12 {
+            if last.exists && last.isHittable { break }
+            app.swipeUp(velocity: .fast)
+        }
+        XCTAssertTrue(last.isHittable)
+        XCTAssertLessThanOrEqual(last.frame.maxY, player.frame.minY + 1)
+        last.tap()
+        XCTAssertTrue(app.buttons["展开播放器，海边散步第54集"].waitForExistence(timeout: 4))
+    }
+
+    @MainActor
     func testMiniPlayerOverScrollingLibrary() throws {
         continueAfterFailure = false
         let shows = ["海边散步", "周末书房", "远方来信", "落日飞车", "城市漫游", "深夜电台",
@@ -417,9 +456,13 @@ final class OfflineTests: XCTestCase {
         row.tap()
         let open = app.buttons["展开播放器，" + title]
         XCTAssertTrue(open.waitForExistence(timeout: 5))
+        let navigationTop = app.navigationBars.firstMatch.frame.minY
         open.tap()
         let speed = app.buttons["播放倍速"]
         XCTAssertTrue(speed.waitForExistence(timeout: 5))
+        // 灵动岛机型的导航栏背景可向上延伸约 6 点。
+        XCTAssertEqual(app.buttons["收起播放器"].frame.minY, navigationTop, accuracy: 8,
+                       "全屏播放器顶部应紧接状态栏，不留表单间隙")
         XCTAssertTrue(speed.isHittable)
         XCTAssertTrue(app.buttons["播放队列"].isHittable)
         XCTAssertEqual(app.buttons["fullPlaybackToggle"].label, "暂停")
@@ -446,6 +489,10 @@ final class OfflineTests: XCTestCase {
         app.buttons["fullPlaybackToggle"].tap()
         app.buttons["更多操作"].tap()
         app.buttons["取消收藏"].tap()
+        app.buttons["更多操作"].tap()
+        app.buttons["添加到播放列表"].tap()
+        XCTAssertTrue(app.navigationBars["添加到播放列表"].waitForExistence(timeout: 4))
+        app.buttons["取消"].tap()
         let timeline = app.descendants(matching: .any)["播放进度"].firstMatch
         XCTAssertTrue(timeline.waitForExistence(timeout: 5))
         XCTAssertFalse(app.sliders["播放进度"].exists)
@@ -470,12 +517,14 @@ final class OfflineTests: XCTestCase {
         speed.tap()
         app.buttons["2×"].tap()
         let artwork = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
-        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        // 慢拖过半屏再停住，松手仍应收起全屏播放器。
+        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.88))
         artwork.press(forDuration: 0.1, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 2)
         XCTAssertTrue(speed.waitForNonExistence(timeout: 4))
         open.tap()
         XCTAssertTrue(speed.waitForExistence(timeout: 5))
-        let grabber = app.buttons["收起播放器"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // 小屏全屏模式下从按钮下半部起拖，避开顶部的系统通知中心手势。
+        let grabber = app.buttons["收起播放器"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
         grabber.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)),
                       withVelocity: .fast, thenHoldForDuration: 0)
         XCTAssertTrue(speed.waitForNonExistence(timeout: 4))
@@ -538,9 +587,9 @@ final class OfflineTests: XCTestCase {
     func testLongQueueScrollsUnderHeading() throws {
         continueAfterFailure = false
         let prefix = UUID().uuidString
-        // 高反差封面让吸顶前后的背景错位在截图中可见。
+        // 在浅色外观下用白底封面检查状态栏对比度和吸顶前后的背景。
         let cover = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 240)).pngData { context in
-            UIColor.systemOrange.setFill()
+            UIColor.white.setFill()
             context.fill(CGRect(x: 0, y: 0, width: 240, height: 240))
             UIColor.systemIndigo.setFill()
             context.fill(CGRect(x: 0, y: 86, width: 240, height: 154))
@@ -558,7 +607,7 @@ final class OfflineTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
-                               "-downloadLatest", "NO", "-oldestFirst", "NO"]
+                               "-downloadLatest", "NO", "-oldestFirst", "NO", "-appearance", "light"]
         app.launch()
         let first = app.buttons["episode.\(prefix)0/sample"]
         XCTAssertTrue(first.waitForExistence(timeout: 10))
@@ -568,10 +617,6 @@ final class OfflineTests: XCTestCase {
         let playback = app.buttons["fullPlaybackToggle"]
         XCTAssertTrue(playback.waitForExistence(timeout: 5))
         let y = playback.frame.midY
-        app.buttons["播放队列"].tap()
-        let heading = app.staticTexts["接下来播放"]
-        XCTAssertTrue(heading.waitForExistence(timeout: 4))
-        let original = heading.frame.minY
         @discardableResult
         func capture(_ name: String) -> UIImage {
             let screenshot = XCUIScreen.main.screenshot()
@@ -581,6 +626,11 @@ final class OfflineTests: XCTestCase {
             add(shot)
             return screenshot.image
         }
+        capture("Player")
+        app.buttons["播放队列"].tap()
+        let heading = app.staticTexts["接下来播放"]
+        XCTAssertTrue(heading.waitForExistence(timeout: 4))
+        let original = heading.frame.minY
         let initial = capture("QueueStart")
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.55))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.42, dy: 0.28))
@@ -641,10 +691,34 @@ final class OfflineTests: XCTestCase {
         app.buttons["播放队列"].tap()
         XCTAssertTrue(heading.waitForExistence(timeout: 3))
         XCTAssertEqual(heading.frame.minY, original, accuracy: 1)
-        handle.press(forDuration: 0.1, thenDragTo: handle.withOffset(CGVector(dx: 0, dy: 265)),
-                     withVelocity: .fast, thenHoldForDuration: 0.5)
+        let expand = app.buttons["展开播放器，第 1 集 海边散步"]
+        let coverButton = app.buttons["显示大封面"]
+        let title = app.staticTexts["第 1 集 海边散步"].firstMatch
+        func centerPoint(_ element: XCUIElement) -> XCUICoordinate {
+            XCTAssertTrue(element.waitForExistence(timeout: 3))
+            let frame = element.frame
+            XCTAssertLessThan(frame.midY, original)
+            return app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+        }
+        func dismissFromQueue(_ element: XCUIElement) {
+            let point = centerPoint(element)
+            let end = point.withOffset(CGVector(dx: 0, dy: app.frame.height * 0.55))
+            point.press(forDuration: 0.1, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+            XCTAssertTrue(playback.waitForNonExistence(timeout: 3))
+            XCTAssertTrue(expand.waitForExistence(timeout: 3))
+        }
+        dismissFromQueue(coverButton)
+        expand.tap()
+        XCTAssertTrue(playback.waitForExistence(timeout: 3))
+        app.buttons["播放队列"].tap()
+        centerPoint(coverButton).tap()
         XCTAssertTrue(heading.waitForNonExistence(timeout: 3))
-        XCTAssertTrue(app.buttons["展开播放器，第 1 集 海边散步"].waitForExistence(timeout: 3))
+        app.buttons["播放队列"].tap()
+        centerPoint(title).tap()
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 3))
+        app.buttons["播放队列"].tap()
+        dismissFromQueue(title)
+        capture("After")
     }
 
     @MainActor

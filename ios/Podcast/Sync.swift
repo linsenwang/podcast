@@ -38,7 +38,8 @@ struct SyncDocument: Codable {
     private var now: Double { (Date().timeIntervalSince1970 * 1000).rounded() }
 
     var maxVersion: Int {
-        max(settingsV ?? 0, progress.values.compactMap(\.v).max() ?? 0, pins?.values.compactMap(\.v).max() ?? 0)
+        max(settingsV ?? 0, progress.values.lazy.compactMap(\.v).max() ?? 0,
+            pins?.values.lazy.compactMap(\.v).max() ?? 0)
     }
 
     mutating func update(_ id: String, position: Double, duration: Double, finished: Bool, version: Int) {
@@ -60,12 +61,26 @@ struct SyncDocument: Codable {
         settingsV = version
     }
 
-    mutating func merge(_ remote: SyncDocument) {
+    struct Changes {
+        var progress = false
+        var completion = false
+        var pins = false
+        var settings = false
+        var any: Bool { progress || pins || settings }
+    }
+
+    @discardableResult
+    mutating func merge(_ remote: SyncDocument) -> Changes {
+        var changes = Changes()
         for (id, item) in remote.progress where item.rank > (progress[id]?.rank ?? (-1, "")) {
+            let old = progress[id]
+            if (old?.finished ?? false) != item.finished || old?.c != item.c { changes.completion = true }
+            changes.progress = true
             progress[id] = item
         }
         if pins == nil { pins = [:] }
         for (id, pin) in remote.pins ?? [:] where pin.rank > (pins?[id]?.rank ?? (-1, "")) {
+            changes.pins = true
             pins?[id] = pin
         }
         if remote.settingsRank > settingsRank, let value = remote.settings, (0.5...4).contains(value.speed) {
@@ -77,7 +92,9 @@ struct SyncDocument: Codable {
             settings = Speeds(speed: value.speed, speeds: presets, speedsRev: 2)
             settingsAt = remote.settingsAt
             settingsV = remote.settingsV
+            changes.settings = true
         }
+        return changes
     }
 }
 
@@ -114,7 +131,7 @@ enum Server {
 
     // 每个客户端只写自己的文件。按批读取，先合并最新的设备，单个文件失败时下次再试。
     static func pull(seen: [String: String], device: String,
-                     apply: @MainActor @escaping (SyncDocument, [String: String]) -> Void) async throws {
+                     apply: @MainActor @escaping (SyncDocument, Int, [String: String]) -> Void) async throws {
         let list = try JSONDecoder().decode([File].self, from: await data("sync/"))
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
@@ -141,7 +158,7 @@ enum Server {
                     stamps[file.name] = file.stamp
                 }
             }
-            await apply(merged, stamps)
+            if !stamps.isEmpty { await apply(merged, merged.maxVersion, stamps) }
         }
         if failed { throw URLError(.cannotParseResponse) }
     }

@@ -3,7 +3,7 @@ import MediaPlayer
 import MediaToolbox
 import UIKit
 
-struct Episode: Codable, Identifiable {
+struct Episode: Codable, Identifiable, Equatable {
     let id: String
     let url: URL
     let title: String

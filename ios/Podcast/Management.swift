@@ -20,6 +20,10 @@ private struct Dashboard: Decodable {
     let Paused: Bool
     let Tasks, Recent: [Job]?
     let Capacity, Free: Int64
+
+    static func fetch(_ path: String) async throws -> Dashboard {
+        try JSONDecoder().decode(Self.self, from: await Server.data(path))
+    }
 }
 
 struct Management: View {
@@ -34,6 +38,7 @@ struct Management: View {
     @State private var filter = ""
     @State private var changed = false
     @State private var requestID = 0
+    @State private var lastLoaded = Date.distantPast
     private let path = "feeds/api/dashboard"
 
     var body: some View {
@@ -64,7 +69,8 @@ struct Management: View {
                         Text("哔哩哔哩").tag("bilibili")
                         Text("YouTube").tag("youtube")
                     }
-                    let channels = model.Channels.filter { matches($0, model.State[$0.ID]) }
+                    let channels = query.isEmpty && filter.isEmpty ? model.Channels :
+                        model.Channels.filter { matches($0, model.State[$0.ID]) }
                     if channels.isEmpty { Text("没有符合条件的订阅源").foregroundStyle(.secondary) }
                     ForEach(channels, id: \.ID) { channel in
                         row(channel, model.State[channel.ID])
@@ -89,11 +95,22 @@ struct Management: View {
         .task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
+                // 快速切回管理页时继续上一次轮询的周期。
+                let remaining = min(5, 5 - Date().timeIntervalSince(lastLoaded))
+                if remaining > 0 {
+                    do { try await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000)) }
+                    catch { return }
+                }
                 if !sending { await load() }
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
-        .onDisappear { if changed { Task { await library.refresh(force: false) } } }
+        .onDisappear {
+            if changed {
+                changed = false
+                Task { await library.refresh(force: false) }
+            }
+        }
     }
 
     @ViewBuilder private func serverSections(_ model: Dashboard) -> some View {
@@ -101,7 +118,7 @@ struct Management: View {
             HStack {
                 Label("抓取中", systemImage: "arrow.triangle.2.circlepath")
                 Spacer()
-                Text("\(model.State.values.filter(\.Busy).count)").monospacedDigit()
+                Text("\(model.State.values.lazy.filter(\.Busy).count)").monospacedDigit()
                 Divider().padding(.horizontal, 10)
                 Label("失败", systemImage: "exclamationmark.circle")
                 Spacer()
@@ -177,9 +194,10 @@ struct Management: View {
         requestID += 1
         let id = requestID
         do {
-            let dashboard = try JSONDecoder().decode(Dashboard.self, from: await Server.data(path))
+            let dashboard = try await Dashboard.fetch(path)
             guard id == requestID, !Task.isCancelled else { return }
             model = dashboard
+            lastLoaded = Date()
             problem = nil
         } catch {
             if id == requestID && !Task.isCancelled { problem = "无法获取管理数据，将自动重试" }

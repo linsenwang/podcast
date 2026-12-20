@@ -16,6 +16,17 @@ private struct MiniPlayerInset: ViewModifier {
 }
 
 extension View {
+    @ViewBuilder func alignSeparatorToContent(bothEdges: Bool = false) -> some View {
+        if #available(iOS 16, *) {
+            alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
+                .alignmentGuide(.listRowSeparatorTrailing) { size in
+                    bothEdges ? size.width : size[.listRowSeparatorTrailing]
+                }
+        } else {
+            self
+        }
+    }
+
     func reservingMiniPlayer() -> some View { modifier(MiniPlayerInset()) }
 
     func firstListRow(_ first: Bool = true) -> some View {
@@ -104,83 +115,126 @@ struct Cover: View {
     }
 }
 
+// 只有呈现面板的外层需要观察这个状态，切换播放器时无需重建单集列表。
+private final class PlayerPresentation: ObservableObject {
+    @Published var showing = false
+}
+
 struct LibraryView: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var playlists: Playlists
     @State private var downloadMessage: String?
-    @State private var settings = false
-    @State private var tab = 0
-    @State private var miniArtwork = CGRect.zero
-    @State private var playerMounted = false
+    @StateObject private var presentation = PlayerPresentation()
 
     var body: some View {
-        ZStack {
-            tabs
-                .allowsHitTesting(!library.expanded)
-                .accessibilityHidden(library.expanded)
-            if library.expanded || playerMounted {
-                PlayerView(miniArtwork: miniArtwork)
-                    .zIndex(1)
-                    .task(id: library.expanded) {
-                        if library.expanded {
-                            playerMounted = true
-                        } else {
-                            do { try await Task.sleep(nanoseconds: PlayerView.transitionNanoseconds) }
-                            catch { return }
-                            playerMounted = false
-                        }
-                    }
+        episodeDialogs(LibraryTabs(presentation: presentation), inPlayer: false)
+            .overlay {
+                Color.black.opacity(presentation.showing ? 0.45 : 0)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                    .animation(.easeInOut(duration: 0.28), value: presentation.showing)
+            }
+            .onChange(of: library.current?.id) { if $0 == nil { presentation.showing = false } }
+            .fullScreenCover(isPresented: $presentation.showing) {
+                let player = episodeDialogs(PlayerView(), inPlayer: true)
+                if #available(iOS 16.4, *) {
+                    player.presentationBackground(.clear)
+                } else {
+                    player
+                }
+            }
+            .onReceive(library.downloads.$message) { downloadMessage = $0 }
+    }
+
+    // 弹窗由当前可见的页面呈现，避免在播放器下方弹出。
+    private func episodeDialogs(_ content: some View, inPlayer: Bool) -> some View {
+        let active = presentation.showing == inPlayer
+        return content
+            .sheet(item: active ? $playlists.adding : .constant(nil)) { episode in
+                AddToPlaylistView(episode: episode)
+            }
+            .alert("下载出错", isPresented: Binding(
+                get: { active && downloadMessage != nil },
+                set: { if !$0 { library.downloads.message = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: { Text(downloadMessage ?? "") }
+    }
+}
+
+private struct LibraryTabs: View {
+    @EnvironmentObject private var library: Library
+    let presentation: PlayerPresentation
+    @State private var settings = false
+    @State private var barHeight: CGFloat?
+
+    var body: some View {
+        GeometryReader { bounds in
+            let bottom = bounds.frame(in: .global).maxY
+            TabView {
+                navigation(bottom: bottom) {
+                    EpisodesView(settings: $settings)
+                }.tabItem { Label("首页", systemImage: "house.fill") }
+                navigation(bottom: bottom) {
+                    CollectionView(settings: $settings)
+                }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }
+                navigation(bottom: bottom) {
+                    Management()
+                }.tabItem { Label("管理", systemImage: "server.rack") }
+            }
+            .overlay(alignment: .bottom) {
+                if let barHeight {
+                    PlayerDock(presentation: presentation)
+                        .padding(.bottom, barHeight)
+                }
             }
         }
-        .sheet(item: $playlists.adding) { episode in
-            AddToPlaylistView(episode: episode)
-        }
-        .onChange(of: tab) { _ in library.dismissUndo() }
         .sheet(isPresented: $settings) { SettingsView() }
-        .onReceive(library.downloads.$message) { downloadMessage = $0 }
-        .alert("下载出错", isPresented: Binding(get: { downloadMessage != nil }, set: { if !$0 { library.downloads.message = nil } })) {
-            Button("好", role: .cancel) {}
-        } message: { Text(downloadMessage ?? "") }
     }
 
-    private var tabs: some View {
-        TabView(selection: $tab) {
-            navigation {
-                EpisodesView(settings: $settings)
-            }.tabItem { Label("首页", systemImage: "house.fill") }.tag(0)
-            navigation {
-                CollectionView(settings: $settings)
-            }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }.tag(1)
-            navigation {
-                Management()
-            }.tabItem { Label("管理", systemImage: "server.rack") }.tag(2)
-        }
+    // 切换时，新导航栈第一帧可能还未给标签栏留空间，沿用上一次有效高度。
+    private func updateBarHeight(_ height: CGFloat) {
+        if height > 0 && height != barHeight { barHeight = height }
     }
 
-    @ViewBuilder private func navigation<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    @ViewBuilder private func navigation<Content: View>(bottom: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
         Group {
             if #available(iOS 16, *) { NavigationStack { content() } }
             else { NavigationView { content() }.navigationViewStyle(.stack) }
         }
         .overlay(alignment: .bottom) {
-            VStack(spacing: 8) {
-                if let message = library.queueNotice {
-                    Label(message, systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.medium)).padding(.vertical, 10).padding(.horizontal, 16)
-                        .background(.regularMaterial, in: Capsule()).padding(.bottom, 4)
-                }
-                Group {
-                    if let episode = library.current {
-                        MiniPlayer(episode: episode) { frame in
-                            miniArtwork = frame
-                            library.expanded = true
-                        }
-                        .padding(.horizontal, 12).padding(.bottom, MiniPlayer.bottomSpacing)
-                    } else {
-                        Color.clear.frame(height: 0)
+            // 同一层材质从播放栏渐变到标签栏下方，避免两块模糊在接缝处截断。
+            Color.clear
+                .frame(height: library.current == nil ? 0 : MiniPlayer.height + MiniPlayer.bottomSpacing)
+                .background { BottomBarBackdrop(hasPlayer: library.current != nil) }
+                .background {
+                    GeometryReader { proxy in
+                        let height = bottom - proxy.frame(in: .global).maxY
+                        Color.clear
+                            .onAppear { updateBarHeight(height) }
+                            .onChange(of: height, perform: updateBarHeight)
                     }
                 }
-                .background { BottomBarBackdrop(hasPlayer: library.current != nil) }
+                .allowsHitTesting(false)
+        }
+        .onDisappear { library.dismissUndo() }
+    }
+}
+
+private struct PlayerDock: View {
+    @EnvironmentObject private var library: Library
+    let presentation: PlayerPresentation
+
+    var body: some View {
+        VStack(spacing: 8) {
+            if let message = library.queueNotice {
+                Label(message, systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium)).padding(.vertical, 10).padding(.horizontal, 16)
+                    .background(.regularMaterial, in: Capsule()).padding(.bottom, 4)
+            }
+            if let episode = library.current {
+                MiniPlayer(episode: episode) { presentation.showing = true }
+                    .padding(.horizontal, 12).padding(.bottom, MiniPlayer.bottomSpacing)
             }
         }
     }
@@ -264,7 +318,7 @@ private struct CollectionView: View {
                 entry("播放列表", icon: "music.note.list") { PlaylistsView() }
                 entry("收藏", icon: "heart", count: library.favorites.count) { FavoritesView() }
                 entry("置顶", icon: "pin", count: library.pinnedEpisodes.count) { PinnedView() }
-                entry("已下载", icon: "arrow.down.circle", count: downloads.items.values.filter(\.ready).count) { OfflineView(settings: $settings) }
+                entry("已下载", icon: "arrow.down.circle", count: downloads.readyCount) { OfflineView(settings: $settings) }
                 entry("最新单集", icon: "clock") { LatestView() }
                 Button { oldest.toggle() } label: {
                     HStack(spacing: 6) {
@@ -303,18 +357,6 @@ private struct ShowGrid: View {
     let oldest: Bool
     private let columns = [GridItem(.adaptive(minimum: 138), spacing: 16)]
 
-    private var shows: [(feed: Feed, episode: Episode)] {
-        library.feeds.compactMap { feed -> (feed: Feed, episode: Episode)? in
-            guard let latest = feed.latest else { return nil }
-            return (feed, latest)
-        }.sorted { a, b in
-            if a.episode.published == b.episode.published {
-                return a.feed.title.localizedStandardCompare(b.feed.title) == .orderedAscending
-            }
-            return oldest ? a.episode.published < b.episode.published : a.episode.published > b.episode.published
-        }
-    }
-
     var body: some View {
         if library.feeds.isEmpty && !library.refreshing {
             Button { Task { await library.refresh() } } label: {
@@ -328,20 +370,47 @@ private struct ShowGrid: View {
                             .aspectRatio(1, contentMode: .fit)
                     }
                 }
-                ForEach(shows, id: \.feed.id) { show in
+                ForEach(library.shows(oldest: oldest)) { feed in
                     NavigationLink {
-                        EpisodesView(settings: $settings, feed: show.feed)
+                        EpisodesView(settings: $settings, feed: feed)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
-                            Cover(episode: show.episode, radius: 10).aspectRatio(1, contentMode: .fit)
-                            Text(show.feed.title.displayText).font(.subheadline.weight(.medium)).lineLimit(1)
-                            let count = show.feed.episodes.lazy.filter { !library.finished($0) }.count
+                            if let latest = feed.latest { Cover(episode: latest, radius: 10).aspectRatio(1, contentMode: .fit) }
+                            Text(feed.title.displayText).font(.subheadline.weight(.medium)).lineLimit(1)
+                            let count = library.unfinishedCount(feed)
                             Text(count == 0 ? "全部听完" : "\(count) 集未完播")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }.buttonStyle(.plain)
                 }
             }
+        }
+    }
+}
+
+// List 在推断每项的行数时可能遍历整个 ForEach，只交给它已经滚到的部分。
+// 数据源仍是完整的有序列表，搜索、置顶和连播不受分页边界影响。
+struct PagedRows<Item: Identifiable, Row: View>: View {
+    let items: ArraySlice<Item>
+    var insets: EdgeInsets? = nil
+    @ViewBuilder let row: (Item) -> Row
+    private static var pageSize: Int { 40 }
+    @State private var limit = Self.pageSize
+
+    var body: some View {
+        let page = items.prefix(limit)
+        let tail = page.suffix(8)
+        ForEach(page) { item in
+            // 固定为一行，List 无需先求出每个子视图的 body 来确定行数。
+            VStack(spacing: 0) { row(item) }
+                .listRowInsets(insets)
+                .alignSeparatorToContent(bothEdges: insets != nil)
+                .firstListRow(item.id == page.first?.id)
+                .onAppear {
+                    if page.count == limit && limit < items.count && tail.contains(where: { $0.id == item.id }) {
+                        limit += Self.pageSize
+                    }
+                }
         }
     }
 }
@@ -354,8 +423,8 @@ private struct FavoritesView: View {
                 Placeholder(symbol: "heart", title: "还没有收藏单集", detail: "长按单集，轻点「收藏」。")
                     .listRowSeparator(.hidden)
             }
-            ForEach(library.favorites) { episode in
-                EpisodeRow(episode: episode, favoritesOnly: true).firstListRow(episode.id == library.favorites.first?.id)
+            PagedRows(items: library.favorites[...], insets: EpisodeRow.insets()) { episode in
+                EpisodeRow(episode: episode, favoritesOnly: true)
             }
         }.listStyle(.plain).reservingMiniPlayer().navigationTitle("收藏")
     }
@@ -369,12 +438,12 @@ private struct PinnedView: View {
                 Placeholder(symbol: "pin", title: "还没有置顶单集", detail: "在单集上向右滑动，轻点「置顶」。")
                     .listRowSeparator(.hidden)
             }
-            ForEach(library.pinnedEpisodes) { episode in
-                EpisodeRow(episode: episode, pinsOnly: true).firstListRow(episode.id == library.pinnedEpisodes.first?.id)
+            PagedRows(items: library.pinnedEpisodes[...], insets: EpisodeRow.insets()) { episode in
+                EpisodeRow(episode: episode, pinsOnly: true)
             }
         }.listStyle(.plain).reservingMiniPlayer().navigationTitle("置顶")
         .toolbar {
-            if !library.finishedPins.isEmpty {
+            if library.hasFinishedPins {
                 Button("取消已完播置顶") { library.unpinFinished() }
             }
         }
@@ -389,8 +458,8 @@ private struct LatestView: View {
                 Placeholder(symbol: "clock", title: "暂无单集", detail: "下拉刷新订阅").listRowSeparator(.hidden)
             }
             let latest = library.latestEpisodes
-            ForEach(latest) { episode in
-                EpisodeRow(episode: episode, latest: true).firstListRow(episode.id == latest.first?.id)
+            PagedRows(items: latest[...], insets: EpisodeRow.insets()) { episode in
+                EpisodeRow(episode: episode, latest: true)
             }
         }
         .listStyle(.plain).reservingMiniPlayer().navigationTitle("最新单集")
@@ -404,8 +473,8 @@ private struct SearchResults: View {
     let query: String
     var body: some View {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let shows = library.feeds.filter { !text.isEmpty && $0.title.localizedCaseInsensitiveContains(text) }
-        let matches = library.ordered.filter { !text.isEmpty && $0.title.localizedCaseInsensitiveContains(text) }
+        let shows = text.isEmpty ? [] : library.feeds.filter { $0.title.localizedCaseInsensitiveContains(text) }
+        let matches = text.isEmpty ? [] : library.ordered.filter { $0.title.localizedCaseInsensitiveContains(text) }
         List {
             if text.isEmpty {
                 Placeholder(symbol: "magnifyingglass", title: "搜索资料库", detail: "输入节目或单集名称")
@@ -425,9 +494,9 @@ private struct SearchResults: View {
             }
             if !matches.isEmpty {
                 Section("单集 · \(matches.count)") {
-                    ForEach(matches) { episode in
-                        EpisodeRow(episode: episode, search: text).firstListRow(episode.id == matches.first?.id)
-                    }
+                    PagedRows(items: matches[...], insets: EpisodeRow.insets()) { episode in
+                        EpisodeRow(episode: episode, search: text)
+                    }.id(text)
                 }
             }
         }.listStyle(.plain)
@@ -451,6 +520,7 @@ private struct EpisodesView: View {
     @EnvironmentObject private var library: Library
     @Binding var settings: Bool
     var feed: Feed?
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("hideFinished") private var hideFinished = true
     @AppStorage("collapsePins") private var collapsed = false
     @State private var done = false
@@ -459,21 +529,15 @@ private struct EpisodesView: View {
 
     private var show: Feed? {
         guard let feed else { return nil }
-        return library.feeds.first { $0.id == feed.id } ?? feed
+        return library.feed(id: feed.id) ?? feed
     }
 
     private var search: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var visible: [Episode] {
         let text = search
-        let results = library.ordered.filter {
-            (feed == nil || feed?.id == $0.feed) &&
-            (done ? library.finished($0) : (!hideFinished || !library.finished($0))) &&
-            (text.isEmpty || $0.title.localizedCaseInsensitiveContains(text))
-        }
-        if !done { return results }
-        let records = library.history.progress
-        return results.sorted { (records[$0.id]?.c ?? 0) > (records[$1.id]?.c ?? 0) }
+        let results = library.episodes(feed: feed?.id, hideFinished: hideFinished, done: done)
+        return text.isEmpty ? results : results.filter { $0.title.localizedCaseInsensitiveContains(text) }
     }
 
     var body: some View {
@@ -528,7 +592,8 @@ private struct EpisodesView: View {
                     }
                 }.firstListRow()
             }
-            ForEach(rows) { row($0).firstListRow($0.id == rows.first?.id) }
+            PagedRows(items: rows, insets: EpisodeRow.insets(dense: feed == nil && typeSize <= .xLarge)) { row($0) }
+                .id(search)
             if episodes.isEmpty { emptyState.listRowSeparator(.hidden) }
         }
         .listStyle(.plain)
@@ -595,7 +660,7 @@ private struct EpisodesView: View {
                 if !done { order }
                 Divider()
                 Button { confirm = true } label: { menuLabel("全部标为已完播", systemImage: "checkmark.circle") }
-                    .disabled(!show.episodes.contains { !library.finished($0) })
+                    .disabled(library.unfinishedCount(show) == 0)
             } label: {
                 Image(systemName: "ellipsis")
             }.accessibilityLabel("筛选和排序")
@@ -604,7 +669,7 @@ private struct EpisodesView: View {
                 order
                 Divider()
                 AudioMixingToggle(inMenu: true)
-                if !library.finishedPins.isEmpty {
+                if library.hasFinishedPins {
                     Button { library.unpinFinished() } label: {
                         menuLabel("取消已完播置顶", systemImage: "pin.slash")
                     }
@@ -674,7 +739,9 @@ struct EpisodeActions: View {
 }
 
 private struct DownloadRing: View {
-    let progress: Double?
+    @ObservedObject var transfer: DownloadProgress
+    let id: String
+    private var progress: Double? { transfer.values[id] }
 
     var body: some View {
         ZStack {
@@ -703,7 +770,7 @@ struct DownloadStatus: View {
                 Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
                     .accessibilityLabel("下载失败")
             } else {
-                DownloadRing(progress: downloads.progress[item.id])
+                DownloadRing(transfer: downloads.progress, id: item.id)
                     .frame(width: 14, height: 14)
             }
         }
@@ -725,7 +792,7 @@ struct DownloadButton: View {
                     .accessibilityLabel("已下载")
             } else if let item, item.error == nil {
                 Button { library.remove(item) } label: {
-                    DownloadRing(progress: downloads.progress[item.id])
+                    DownloadRing(transfer: downloads.progress, id: item.id)
                         .frame(width: 22, height: 22)
                         .overlay(Image(systemName: "stop.fill").font(.system(size: 9)))
                 }.accessibilityLabel("取消下载")
@@ -736,6 +803,20 @@ struct DownloadButton: View {
                 }.accessibilityLabel(item == nil ? "下载单集" : "重新下载")
             }
         }.font(.title3).frame(width: 40, height: 44).contentShape(Rectangle()).buttonStyle(.borderless)
+    }
+}
+
+private struct TransferStatus: View {
+    @EnvironmentObject private var downloads: Downloads
+    let item: Download
+    @ObservedObject var transfer: DownloadProgress
+
+    var body: some View {
+        Text(downloads.statusText(item))
+            .font(.caption).foregroundStyle(item.error == nil || item.waitingToRetry ? Color.secondary : .orange)
+        if let progress = transfer.values[item.id] {
+            ProgressView(value: progress).accessibilityHidden(true)
+        }
     }
 }
 
@@ -754,6 +835,10 @@ private struct EpisodeRow: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     private var dense: Bool { onHome && typeSize <= .xLarge }
+
+    static func insets(dense: Bool = false) -> EdgeInsets {
+        EdgeInsets(top: dense ? 10 : 14, leading: 18, bottom: dense ? 10 : 14, trailing: 18)
+    }
 
     private var date: String {
         let day = Date(timeIntervalSince1970: episode.published / 1000)
@@ -819,11 +904,7 @@ private struct EpisodeRow: View {
                             if !offline || item?.ready == true { DownloadStatus(episode: episode) }
                         }.font(.caption).foregroundStyle(.secondary)
                         if offline, let item, !item.ready {
-                            Text(downloads.statusText(item))
-                                .font(.caption).foregroundStyle(item.error == nil || item.waitingToRetry ? Color.secondary : .orange)
-                            if let progress = downloads.progress[item.id] {
-                                ProgressView(value: progress).accessibilityHidden(true)
-                            }
+                            TransferStatus(item: item, transfer: downloads.progress)
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }.multilineTextAlignment(.leading).contentShape(Rectangle())
@@ -835,7 +916,6 @@ private struct EpisodeRow: View {
                 DownloadButton(episode: episode)
             }
         }
-        .listRowInsets(EdgeInsets(top: dense ? 10 : 14, leading: 18, bottom: dense ? 10 : 14, trailing: 18))
         .contextMenu { EpisodeActions(episode: episode) }
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if let item {
@@ -876,7 +956,7 @@ private struct ShowRow: View {
     @EnvironmentObject private var library: Library
     let feed: Feed
     var body: some View {
-        let count = feed.episodes.lazy.filter { !library.finished($0) }.count
+        let count = library.unfinishedCount(feed)
         HStack(spacing: 14) {
             if let episode = feed.latest { Cover(episode: episode).frame(width: 54, height: 54) }
             VStack(alignment: .leading, spacing: 4) {
@@ -905,7 +985,7 @@ private struct Subscriptions: View {
     @State private var query = ""
     var body: some View {
         List {
-            let shows = library.feeds.filter { query.isEmpty || $0.title.localizedCaseInsensitiveContains(query) }
+            let shows = query.isEmpty ? library.feeds : library.feeds.filter { $0.title.localizedCaseInsensitiveContains(query) }
             if shows.isEmpty && !library.refreshing {
                 Placeholder(symbol: query.isEmpty ? "square.stack" : "magnifyingglass",
                             title: query.isEmpty ? "暂无节目" : "没有找到节目",
@@ -931,8 +1011,7 @@ private struct OfflineView: View {
     @Binding var settings: Bool
     @State private var clear = false
     var body: some View {
-        let ready = downloads.ordered.filter(\.ready)
-        let other = downloads.ordered.filter { !$0.ready }
+        let (ready, other) = downloads.sections
         List {
             if downloads.items.isEmpty {
                 Placeholder(symbol: "arrow.down.circle", title: "还没有下载",
@@ -940,15 +1019,15 @@ private struct OfflineView: View {
             }
             if !other.isEmpty {
                 Section("下载任务 · \(other.count)") {
-                    ForEach(other) { item in
-                        EpisodeRow(episode: item.episode, offline: true).firstListRow(item.id == other.first?.id)
+                    PagedRows(items: other[...], insets: EpisodeRow.insets()) { item in
+                        EpisodeRow(episode: item.episode, offline: true)
                     }
                 }
             }
             if !ready.isEmpty {
                 Section("已下载 \(ready.count) 集，\(fileSize(downloads.total))") {
-                    ForEach(ready) { item in
-                        EpisodeRow(episode: item.episode, offline: true).firstListRow(item.id == ready.first?.id)
+                    PagedRows(items: ready[...], insets: EpisodeRow.insets()) { item in
+                        EpisodeRow(episode: item.episode, offline: true)
                     }
                 }
             }
@@ -970,7 +1049,7 @@ private struct OfflineView: View {
             }
             .confirmationDialog("移除 \(ready.count) 集下载，释放 \(fileSize(downloads.total))？收听记录将保留。",
                                 isPresented: $clear, titleVisibility: .visible) {
-                Button("移除所有下载", role: .destructive) { ready.forEach(library.remove) }
+                Button("移除所有下载", role: .destructive) { library.removeDownloads(ready) }
             }
     }
 }
