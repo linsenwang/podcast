@@ -159,7 +159,7 @@ private struct ArtworkBounds: PreferenceKey {
     }
 }
 
-// 拖动只更新整页位移和背景圆角，不让播放队列跟着每一帧重新布局。
+// 拖动只更新整页位移，不让播放队列跟着每一帧重新布局。
 private struct PlayerSurface: ViewModifier {
     let episode: Episode
     let insets: EdgeInsets
@@ -172,7 +172,6 @@ private struct PlayerSurface: ViewModifier {
             .background {
                 // 显式补足安全区，避免下拉离开屏幕边缘时背景突然缩短。
                 PlayerBackdrop(episode: episode)
-                    .clipShape(RoundedRectangle(cornerRadius: min(28, offset * 0.25), style: .continuous))
                     .padding(EdgeInsets(top: -insets.top, leading: -insets.leading,
                                         bottom: -insets.bottom, trailing: -insets.trailing))
             }

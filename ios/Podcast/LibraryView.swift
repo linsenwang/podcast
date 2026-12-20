@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 // NavigationStack 外层的安全区不会可靠地传到各个滚动视图。
 // 播放器常驻在导航栈上方，滚动内容在页面内为它留出空间。
@@ -162,6 +163,12 @@ struct LibraryView: View {
     }
 }
 
+@ViewBuilder
+private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    if #available(iOS 16, *) { NavigationStack { content() } }
+    else { NavigationView { content() }.navigationViewStyle(.stack) }
+}
+
 private struct LibraryTabs: View {
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
@@ -174,7 +181,9 @@ private struct LibraryTabs: View {
             TabView {
                 navigation(bottom: bottom) {
                     EpisodesView(settings: $settings)
-                }.tabItem { Label("首页", systemImage: "house.fill") }
+                }
+                .background { TabPreparation() }
+                .tabItem { Label("首页", systemImage: "house.fill") }
                 navigation(bottom: bottom) {
                     CollectionView(settings: $settings)
                 }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }
@@ -198,26 +207,58 @@ private struct LibraryTabs: View {
     }
 
     @ViewBuilder private func navigation<Content: View>(bottom: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
-        Group {
-            if #available(iOS 16, *) { NavigationStack { content() } }
-            else { NavigationView { content() }.navigationViewStyle(.stack) }
-        }
-        .overlay(alignment: .bottom) {
-            // 同一层材质从播放栏渐变到标签栏下方，避免两块模糊在接缝处截断。
-            Color.clear
-                .frame(height: library.current == nil ? 0 : MiniPlayer.height + MiniPlayer.bottomSpacing)
-                .background { BottomBarBackdrop(hasPlayer: library.current != nil) }
-                .background {
-                    GeometryReader { proxy in
-                        let height = bottom - proxy.frame(in: .global).maxY
-                        Color.clear
-                            .onAppear { updateBarHeight(height) }
-                            .onChange(of: height, perform: updateBarHeight)
+        tabNavigation(content)
+            .overlay(alignment: .bottom) {
+                // 同一层材质从播放栏渐变到标签栏下方，避免两块模糊在接缝处截断。
+                Color.clear
+                    .frame(height: library.current == nil ? 0 : MiniPlayer.height + MiniPlayer.bottomSpacing)
+                    .background { BottomBarBackdrop(hasPlayer: library.current != nil) }
+                    .background {
+                        GeometryReader { proxy in
+                            let height = bottom - proxy.frame(in: .global).maxY
+                            Color.clear
+                                .onAppear { updateBarHeight(height) }
+                                .onChange(of: height, perform: updateBarHeight)
+                        }
                     }
+                    .allowsHitTesting(false)
+            }
+            .onDisappear { library.dismissUndo() }
+    }
+}
+
+// 首次布局搜索栏和设置控件开销较大。在首页显示后分开准备，不加载封面或启动管理轮询。
+private struct TabPreparation: View {
+    private enum Step { case waiting, library, playback, settings, finished }
+    @State private var step = Step.waiting
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        if step != .finished {
+            ZStack {
+                if step == .library {
+                    tabNavigation { CollectionView(settings: .constant(false), preparing: true) }
+                } else if step == .playback || step == .settings {
+                    // 先测量顶部播放控件，再让 List 生成其余首屏行。
+                    tabNavigation { List { SettingsView(inline: true) } }
+                        .frame(maxHeight: step == .playback ? 220 : .infinity)
                 }
-                .allowsHitTesting(false)
+                Color(uiColor: .systemBackground)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            // 默认运行循环模式在跟踪滚动手势时暂停。离开首页立即释放预布局内容。
+            .onReceive(Timer.publish(every: 0.32, on: .main, in: .default).autoconnect()) { _ in
+                guard phase == .active else { return }
+                switch step {
+                case .waiting: step = .library
+                case .library: step = .playback
+                case .playback: step = .settings
+                case .settings, .finished: step = .finished
+                }
+            }
+            .onDisappear { step = .finished }
         }
-        .onDisappear { library.dismissUndo() }
     }
 }
 
@@ -281,6 +322,7 @@ private struct SettingsMenu<Options: View>: View {
 private struct CollectionView: View {
     @EnvironmentObject private var library: Library
     @Binding var settings: Bool
+    var preparing = false
     @EnvironmentObject private var downloads: Downloads
     @AppStorage("libraryOldest") private var oldest = false
 
@@ -328,7 +370,9 @@ private struct CollectionView: View {
                     }.frame(minHeight: 44)
                 }.buttonStyle(.plain).accessibilityHint("更改节目排序")
                     .padding(.top, 30).padding(.bottom, 4)
-                ShowGrid(settings: $settings, oldest: oldest).padding(.trailing, 20)
+                if !preparing {
+                    ShowGrid(settings: $settings, oldest: oldest).padding(.trailing, 20)
+                }
             }.padding(.leading, 20).padding(.bottom, 20)
         }
         .refreshable { await library.refresh() }
