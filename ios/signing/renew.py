@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 BASE = Path(__file__).resolve().parent
 STATE = BASE / "installed.json"
+NOTIFICATION_GROUP = "com.yangqian.podcast-signing"
 DEFAULT_XCODE = "/Applications/Xcode.app/Contents/Developer"
 CACHE_DIRS = [
     Path.home() / "Library/Developer/Xcode/UserData/Provisioning Profiles",
@@ -30,6 +31,51 @@ def log(message):
 
 def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+class ManualAction(ValueError):
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+def notify_once(action):
+    marker = BASE / f"notified-{action.reason}"
+    try:
+        if marker.exists():
+            return
+        notifier = shutil.which("terminal-notifier", path="/opt/homebrew/bin:/usr/local/bin")
+        if not notifier:
+            raise FileNotFoundError("terminal-notifier is not installed")
+        options = ["-activate", "com.apple.dt.Xcode"] if action.reason == "account" else []
+        run(notifier, "-group", NOTIFICATION_GROUP, "-title", "播客自动续签",
+            "-message", str(action), *options, timeout=15)
+        marker.touch()
+        log(f"Submitted macOS notification for {action.reason}.")
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f"Could not send or record notification: {error}")
+
+
+def clear_notice(*reasons):
+    for reason in reasons:
+        try:
+            (BASE / f"notified-{reason}").unlink(missing_ok=True)
+        except OSError as error:
+            log(f"Could not reset notification: {error}")
+
+
+def check_signing_errors(details):
+    # Only use explicit diagnostics from the current failed Xcode invocation.
+    for line in details.lower().splitlines():
+        if "error:" not in line:
+            continue
+        if any(text in line for text in ("no accounts:", "no account for team",
+                                         "your session has expired", "please log in again",
+                                         "please sign in again")):
+            raise ManualAction("account", "请打开 Xcode → Settings → Apple Accounts，重新登录原签名账号。")
+        if "agreement" in line and any(text in line for text in (
+                "must accept", "has not been accepted", "needs to be updated")):
+            raise ManualAction("agreement", "请登录 Apple Developer 网站，查看并处理待确认的开发者协议。")
 
 
 def xcode_environment(config):
@@ -78,17 +124,24 @@ def checked_build(config, work, minimum_expiry):
                         backups.append((cached, backup))
                 except (subprocess.CalledProcessError, plistlib.InvalidFileException):
                     continue
-        products = work / "products"
+        # A Personal Team's device registration may expire along with the profile.
+        derived = work / "derived"
         with (BASE / "xcodebuild.log").open("w") as log_file:
             run("/usr/bin/xcodebuild", "-project", str(BASE / "source/ios/Podcast.xcodeproj"),
-                "-target", "Podcast", "-sdk", "iphoneos", "-configuration", "Debug",
-                f"SYMROOT={products}", f"OBJROOT={work / 'build'}",
+                "-scheme", "Podcast", "-configuration", "Debug",
+                "-destination", f'id={config["device_udid"]}', "-derivedDataPath", str(derived),
                 f'DEVELOPMENT_TEAM={config["team"]}', f'PRODUCT_BUNDLE_IDENTIFIER={config["bundle"]}',
-                "-allowProvisioningUpdates", "build", stdout=log_file,
+                "-allowProvisioningUpdates", "-allowProvisioningDeviceRegistration", "build", stdout=log_file,
                 stderr=subprocess.STDOUT, env=xcode_environment(config), timeout=600)
-        app = products / "Debug-iphoneos/Podcast.app"
+        clear_notice("account", "agreement")
+        app = derived / "Build/Products/Debug-iphoneos/Podcast.app"
         run("/usr/bin/codesign", "--verify", "--strict", str(app), timeout=15)
         return app
+    except subprocess.CalledProcessError as error:
+        if error.cmd[0] == "/usr/bin/xcodebuild":
+            details = (BASE / "xcodebuild.log").read_text(errors="replace")
+            check_signing_errors(details)
+        raise
     finally:
         for cached, backup in backups:
             if not cached.exists():
@@ -99,7 +152,8 @@ def installed_app(config, work):
     apps = device_info(config, "apps", work, "--bundle-id", config["bundle"])["apps"]
     app = next((entry for entry in apps if entry["bundleIdentifier"] == config["bundle"]), None)
     if app is None or not app["builtByDeveloper"]:
-        raise ValueError("Expected development build is missing on the iPhone")
+        raise ManualAction("app", "iPhone 上找不到开发版「播客」。请确认设备和安装的 App 版本。")
+    clear_notice("app")
     return app
 
 
@@ -197,7 +251,8 @@ def resign(config, work, state, donor):
             result = run('/usr/bin/codesign', '-d', '--entitlements', ':-', str(bundle), capture_output=True)
             return plistlib.loads(result.stdout)
         if entitlements(part) != entitlements(fresh):
-            raise ValueError('Capabilities changed. Refresh the signing project before renewal')
+            raise ManualAction("capabilities", "播客的签名权限已变更。请用当前版本重新配置续签项目。")
+        clear_notice("capabilities")
         shutil.copyfile(provisioning, part / provisioning.name)
         run('/usr/bin/codesign', '--force', '--sign', identity,
             '--preserve-metadata=identifier,entitlements,flags', '--generate-entitlement-der', str(part), timeout=60)
@@ -229,13 +284,9 @@ def main(prepare_only, record=None):
 
     with tempfile.TemporaryDirectory(prefix="renew-", dir=BASE) as path:
         work = Path(path)
-        if not prepare_only:
-            installed = installed_app(config, work)
-            if installed["url"] != installed_state["url"]:
-                raise ValueError("App changed during check. Retrying next time")
-            if app_is_running(config, installed["url"], work) and not urgent:
-                log("Podcast is running. Will try again at the next scheduled check.")
-                return
+        if not prepare_only and not urgent and app_is_running(config, installed_state["url"], work):
+            log("Podcast is running. Will try again at the next scheduled check.")
+            return
 
         if not prepare_only and urgent:
             log("The profile has at most 24 hours left. Proceeding with an urgent renewal.")
@@ -289,4 +340,6 @@ if __name__ == "__main__":
             main(args.prepare_only, args.record)
         except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
             log(f"Renewal deferred: {error}. See xcodebuild.log for signing details.")
+            if isinstance(error, ManualAction) and not (args.prepare_only or args.record):
+                notify_once(error)
             raise SystemExit(1)

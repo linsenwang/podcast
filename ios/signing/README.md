@@ -23,7 +23,15 @@ launchctl kickstart "gui/$(id -u)/com.yangqian.podcast-signing"
 tail -n 20 "$HOME/Library/Application Support/PodcastSigning/renewal.log"
 ```
 
-可测试签名并跳过手机安装。
+## 需要手动处理时的通知
+
+自动续签时，如果 Xcode 明确要求重新登录、确认开发者协议，或脚本发现手机上缺少开发版、签名权限变更，Mac 会发送「播客自动续签」通知。同一问题只提醒一次，对应检查通过后恢复提醒。手机暂时断连、网络超时、App 运行中等情况只记录日志并等待重试。手动运行 `--prepare-only` 或 `--record` 不发送通知。
+
+通知使用 Homebrew 的 `terminal-notifier`（可用 `brew install terminal-notifier` 安装），需在 macOS 的「系统设置 → 通知」中允许它发送通知。通知失败不影响后续续签，下次遇到该问题会再尝试提醒。
+
+如果 `xcodebuild.log` 中出现 `No Accounts`，点击登录提醒打开 Xcode，在 Settings → Apple Accounts 登录原开发团队的账号。确认 iPhone 已连接后，运行上面的 `kickstart` 命令，或等下次定时检查。看到 `Renewed and installed Podcast` 才表示已完成覆盖安装。无需卸载手机上的 App。
+
+申请签名时，Xcode 会以配置中的 iPhone 为目标，必要时向 Apple 重新登记这台设备。测试签名时也请连接该设备，以下命令会跳过安装。
 
 ```sh
 /usr/bin/python3 "$HOME/Library/Application Support/PodcastSigning/renew.py" --prepare-only
