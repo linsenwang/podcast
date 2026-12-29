@@ -228,6 +228,7 @@ final class Playback {
     private var timeObserver: Any?
     private var endObservers: [NSObjectProtocol] = []
     private var sessionObservers: [NSObjectProtocol] = []
+    private weak var activeVideo: AVPlayer?
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
     private var artworkTask: Task<Void, Never>?
     private var audioMixTask: Task<Void, Never>?
@@ -391,6 +392,11 @@ final class Playback {
         onChange?()
     }
 
+    // 连按时从上一次尚未完成的目标位置继续跳，避免重复落在同一点。
+    func skip(by seconds: TimeInterval) {
+        seek(to: position + seconds)
+    }
+
     func seek(to seconds: Double) {
         guard episode != nil, seconds.isFinite else { return }
         let target = max(0, duration > 0 ? min(seconds, max(0, duration - 0.5)) : seconds)
@@ -456,6 +462,28 @@ final class Playback {
         applyVolume()
         playbackError = nil
         changed()
+    }
+
+    // 视频接管音频会话时，不能让锁屏的播放操作同时唤醒暂停的播客。
+    func prepareVideo(_ video: AVPlayer) {
+        if wantsPlayback { pause() }
+        activeVideo = video
+        for (command, target) in remoteTargets { command.removeTarget(target) }
+        remoteTargets.removeAll()
+        if published { nowPlaying.nowPlayingInfo = nil }
+        video.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        do {
+            try session.setCategory(.playback, mode: .moviePlayback, policy: .default)
+            try session.setActive(true)
+        } catch { NSLog("无法激活视频音频会话 %@", error.localizedDescription) }
+    }
+
+    func finishVideo(_ video: AVPlayer) {
+        guard activeVideo === video else { return }
+        activeVideo = nil
+        if !wantsPlayback { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
+        configureRemoteCommands()
+        publishNowPlaying()
     }
 
     private func activateSession(mixing: Bool) throws {
@@ -736,7 +764,7 @@ final class Playback {
     }
 
     private func publishNowPlaying() {
-        guard published, let episode else { return }
+        guard activeVideo == nil, published, let episode else { return }
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: episode.title.displayText,
             MPMediaItemPropertyArtist: episode.artist.displayText,
@@ -763,23 +791,23 @@ final class Playback {
 
     private func configureRemoteCommands() {
         let commands = MPRemoteCommandCenter.shared()
-        commands.skipBackwardCommand.preferredIntervals = [10]
-        commands.skipForwardCommand.preferredIntervals = [30]
+        let backward: TimeInterval = 10
+        let forward: TimeInterval = 30
+        commands.skipBackwardCommand.preferredIntervals = [NSNumber(value: backward)]
+        commands.skipForwardCommand.preferredIntervals = [NSNumber(value: forward)]
         install(commands.playCommand) { player, _ in player.play() }
-        install(commands.nextTrackCommand) { player, _ in
-            guard !player.queue.isEmpty else { return }
-            player.checkpoint()
-            player.advance()
-        }
+        // 耳机的多击手势可能被系统转成上/下一曲，和锁屏的跳转命令使用相同的单集内操作。
+        install(commands.nextTrackCommand) { player, _ in player.skip(by: forward) }
+        install(commands.previousTrackCommand) { player, _ in player.skip(by: -backward) }
         install(commands.pauseCommand) { player, _ in player.pause() }
         install(commands.togglePlayPauseCommand) { player, _ in
             if player.wantsPlayback { player.pause() } else { player.play() }
         }
         install(commands.skipBackwardCommand) { player, event in
-            player.seek(to: player.position - ((event as? MPSkipIntervalCommandEvent)?.interval ?? 10))
+            player.skip(by: -((event as? MPSkipIntervalCommandEvent)?.interval ?? backward))
         }
         install(commands.skipForwardCommand) { player, event in
-            player.seek(to: player.position + ((event as? MPSkipIntervalCommandEvent)?.interval ?? 30))
+            player.skip(by: (event as? MPSkipIntervalCommandEvent)?.interval ?? forward)
         }
         install(commands.changePlaybackPositionCommand) { player, event in
             if let event = event as? MPChangePlaybackPositionCommandEvent { player.seek(to: event.positionTime) }
@@ -790,7 +818,7 @@ final class Playback {
     private func install(_ command: MPRemoteCommand, action: @escaping (Playback, MPRemoteCommandEvent) -> Void) {
         let target = command.addTarget { [weak self] event in
             DispatchQueue.main.async {
-                if let self, self.episode != nil { action(self, event) }
+                if let self, self.episode != nil, self.activeVideo == nil { action(self, event) }
             }
             return .success
         }
@@ -798,9 +826,11 @@ final class Playback {
     }
 
     private func updateRemoteCommands() {
+        guard activeVideo == nil else { return }
         let commands = MPRemoteCommandCenter.shared()
         let available = episode != nil
-        commands.nextTrackCommand.isEnabled = !queue.isEmpty
+        commands.nextTrackCommand.isEnabled = available
+        commands.previousTrackCommand.isEnabled = available
         commands.playCommand.isEnabled = available && !wantsPlayback
         commands.pauseCommand.isEnabled = available && wantsPlayback
         commands.togglePlayPauseCommand.isEnabled = available

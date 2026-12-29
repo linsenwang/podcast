@@ -523,6 +523,7 @@ struct SMBPreview: View {
             orientation.restore()
             player?.pause()
             player?.replaceCurrentItem(with: nil)
+            if let player { library.player.finishVideo(player) }
             stream = nil
             if let localURL { try? FileManager.default.removeItem(at: localURL.deletingLastPathComponent()) }
         }
@@ -548,7 +549,7 @@ struct SMBPreview: View {
         let source = SMBStream(folder, entry)
         stream = source
         let next = AVPlayer(playerItem: AVPlayerItem(asset: source.asset))
-        if library.now.state.playing { library.toggle() }
+        library.player.prepareVideo(next)
         player = next
         if speed == 1 { next.play() } else { next.playImmediately(atRate: speed) }
     }

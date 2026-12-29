@@ -462,6 +462,33 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
+    func testNearEndBookmarkDoesNotAdvanceUntilPlaybackEnds() throws {
+        let (app, rows) = try launchSeries(downloads: 2)
+        rows[0].tap()
+        app.buttons["展开播放器，第一集"].tap()
+        let toggle = app.buttons["fullPlaybackToggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        toggle.tap()
+        // 暂停时快进到 59.5 秒，触发 98% 完播书签，但音频还有半秒。
+        let forward = app.buttons["前进 30 秒"]
+        forward.tap()
+        forward.tap()
+        XCTAssertTrue(app.staticTexts["第一集"].exists)
+        XCTAssertEqual(toggle.label, "播放")
+        let timeline = app.descendants(matching: .any)["播放进度"].firstMatch
+        XCTAssertEqual(timeline.value as? String, "0:59")
+        toggle.tap()
+        XCTAssertTrue(app.staticTexts["第二集"].waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.label, "暂停")
+        toggle.tap()
+        app.buttons["收起播放器"].tap()
+        for row in rows.prefix(2) {
+            row.swipeRight()
+            app.buttons["移除"].tap()
+        }
+    }
+
+    @MainActor
     func testNaturalEndStaysInOfflineQueue() throws {
         let (app, rows) = try launchSeries(downloads: 2, seconds: 8)
         app.tabBars.buttons["资料库"].tap()

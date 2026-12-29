@@ -510,7 +510,7 @@ private struct PlaybackControls: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button { library.player.seek(to: now.state.position - 10) } label: {
+            Button { library.player.skip(by: -10) } label: {
                 Image(systemName: "gobackward.10").frame(width: 64, height: 58)
             }.buttonStyle(TransportPress(turn: -12)).accessibilityLabel("后退 10 秒")
             Spacer(minLength: 0)
@@ -519,7 +519,7 @@ private struct PlaybackControls: View {
                     .font(.system(size: 36, weight: .semibold)).frame(width: 64, height: 58)
             }.buttonStyle(TransportPress()).accessibilityLabel(now.state.toggleLabel).accessibilityIdentifier("fullPlaybackToggle")
             Spacer(minLength: 0)
-            Button { library.player.seek(to: now.state.position + 30) } label: {
+            Button { library.player.skip(by: 30) } label: {
                 Image(systemName: "goforward.30").frame(width: 64, height: 58)
             }.buttonStyle(TransportPress(turn: 12)).accessibilityLabel("前进 30 秒")
         }.font(.system(size: 26, weight: .medium)).padding(.horizontal, 12)

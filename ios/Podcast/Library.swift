@@ -633,12 +633,7 @@ final class Library: ObservableObject {
             selected(state.id)
             updateQueue()
         }
-        // 与网页端共用 98% 完播规则。自然结束已切到下一集，旧书签不能再次切集。
-        if state.progress.contains(where: { $0.id == state.id && $0.finished }) {
-            updateQueue()
-            player.advance()
-            return
-        }
+        // 98% 书签只标记收听记录。自动连播由播放器收到实际结束通知后触发。
         if paused || changed || state.progress.contains(where: { $0.finished }) { cleanFinishedItems() }
         if state.playing, !state.buffering, let episode = state.episode, automaticID != episode.id,
            defaults.bool(forKey: "automaticDownload") {
