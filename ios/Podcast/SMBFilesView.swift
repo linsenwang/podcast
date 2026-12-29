@@ -1,5 +1,130 @@
 import SwiftUI
+import LocalAuthentication
 import UniformTypeIdentifiers
+
+@MainActor
+final class SMBAccess: ObservableObject {
+    enum State: Equatable { case locked, checking, unlocked, denied(String) }
+    @Published private(set) var state = State.locked
+    private var context: LAContext?
+
+    func update(selected: Bool, phase: ScenePhase) {
+        // 系统验证弹窗本身也会让场景暂时 inactive。
+        if !selected || phase == .background {
+            context?.invalidate()
+            context = nil
+            state = .locked
+        } else if phase == .active, state == .locked {
+            unlock()
+        }
+    }
+
+    func unlock() {
+        guard state != .checking, state != .unlocked else { return }
+        let attempt = LAContext()
+        attempt.localizedFallbackTitle = ""
+        context = attempt
+        state = .checking
+        #if DEBUG && targetEnvironment(simulator)
+        // 界面测试只模拟首次验证成功，重新进入时走系统验证。
+        if simulateFirstSuccess {
+            simulateFirstSuccess = false
+            finish(attempt, success: true, error: nil)
+            return
+        }
+        #endif
+        let policy = LAPolicy.deviceOwnerAuthenticationWithBiometrics
+        var error: NSError?
+        guard attempt.canEvaluatePolicy(policy, error: &error) else {
+            finish(attempt, success: false, error: error)
+            return
+        }
+        Task { [weak self] in
+            do {
+                let success = try await attempt.evaluatePolicy(policy, localizedReason: "解锁「文件」以访问共享文件和已保存的连接")
+                self?.finish(attempt, success: success, error: nil)
+            } catch {
+                self?.finish(attempt, success: false, error: error)
+            }
+        }
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private var simulateFirstSuccess = ProcessInfo.processInfo.environment["PODCAST_TEST_SMB_AUTH"] == "once"
+    #endif
+
+    private func finish(_ attempt: LAContext, success: Bool, error: Error?) {
+        // 离开标签后，旧请求即使返回成功也不能解锁新的浏览会话。
+        guard context === attempt else { return }
+        context = nil
+        if success { state = .unlocked; return }
+        switch (error as? LAError)?.code {
+        case .biometryNotEnrolled, .passcodeNotSet:
+            state = .denied("请先在系统设置中录入指纹或面容。")
+        case .biometryNotAvailable:
+            state = .denied("生物识别不可用，请检查系统设置和应用权限。")
+        case .biometryLockout:
+            state = .denied("生物识别已锁定，请用密码解锁设备后重试。")
+        case .userCancel, .systemCancel, .appCancel:
+            state = .denied("需要验证身份才能查看文件。")
+        default:
+            state = .denied("验证未通过，请重试。")
+        }
+    }
+}
+
+struct SMBLockView: View {
+    @ObservedObject var access: SMBAccess
+
+    var body: some View {
+        VStack(spacing: 16) {
+            Image(systemName: "lock.fill").font(.largeTitle).foregroundColor(.podcast)
+                .accessibilityHidden(true)
+            Text("文件已锁定").font(.title2.bold())
+            if case .denied(let message) = access.state {
+                Text(message).foregroundColor(.secondary).multilineTextAlignment(.center)
+                Button("重新验证") { access.unlock() }
+                    .buttonStyle(.borderedProminent).accessibilityIdentifier("smb.unlock")
+            } else {
+                ProgressView("正在验证…")
+            }
+        }
+        .padding(32)
+    }
+}
+
+// 在窗口上覆盖模糊快照，连同弹窗和全屏预览一起遮挡。后台销毁导航栈时保留这层快照。
+struct SMBPrivacyCover: ViewModifier {
+    let enabled: Bool
+    @State private var cover: UIView?
+
+    func body(content: Content) -> some View {
+        content
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.willDeactivateNotification)) { note in
+                guard enabled, cover == nil, let scene = note.object as? UIWindowScene,
+                      let window = scene.keyWindow else { return }
+                let shield = UIView(frame: window.bounds)
+                shield.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                shield.backgroundColor = .systemBackground
+                shield.accessibilityElementsHidden = true
+                if let snapshot = window.snapshotView(afterScreenUpdates: false) {
+                    snapshot.frame = shield.bounds
+                    snapshot.autoresizingMask = shield.autoresizingMask
+                    shield.addSubview(snapshot)
+                }
+                let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemThickMaterial))
+                blur.frame = shield.bounds
+                blur.autoresizingMask = shield.autoresizingMask
+                shield.addSubview(blur)
+                window.addSubview(shield)
+                cover = shield
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIScene.didActivateNotification)) { _ in
+                cover?.removeFromSuperview()
+                cover = nil
+            }
+    }
+}
 
 private struct SMBEditor: Identifiable {
     let id = UUID()

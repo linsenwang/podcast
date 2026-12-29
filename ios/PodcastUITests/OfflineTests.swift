@@ -179,7 +179,8 @@ final class OfflineTests: XCTestCase {
 
     @MainActor
     private func launchSeries(downloads: Int = 0, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil,
-                              rangeRetry: XCTestExpectation? = nil, automatic: Bool = false) throws
+                              rangeRetry: XCTestExpectation? = nil, automatic: Bool = false,
+                              unlockFilesOnce: Bool = false) throws
         -> (app: XCUIApplication, rows: [XCUIElement]) {
         continueAfterFailure = false
         let feed = UUID().uuidString
@@ -192,6 +193,7 @@ final class OfflineTests: XCTestCase {
         let listener = try server(catalog: catalog, seconds: seconds, unavailableOnce: unavailableOnce, rangeRetry: rangeRetry)
         addTeardownBlock { listener.cancel() }
         let app = XCUIApplication()
+        if unlockFilesOnce { app.launchEnvironment["PODCAST_TEST_SMB_AUTH"] = "once" }
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
                                "-downloadLatest", downloads == 0 ? "NO" : "YES", "-latestCount", String(max(1, downloads)),
@@ -1698,8 +1700,38 @@ final class OfflineTests: XCTestCase {
 #if targetEnvironment(simulator)
 extension OfflineTests {
     @MainActor
-    func testFileBrowserLoginForm() throws {
+    private func assertFilesLocked(_ app: XCUIApplication) {
+        XCTAssertTrue(app.buttons["smb.unlock"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["smb.add"].exists)
+        XCTAssertFalse(app.buttons["选取文件夹"].exists)
+        XCTAssertFalse(app.textFields["smb.host"].exists)
+    }
+
+    @MainActor
+    func testFileBrowserRequiresBiometrics() throws {
+        // 临时模拟器没有录入生物识别信息。
         let (app, _) = try launchSeries()
+        app.tabBars.buttons["文件"].tap()
+        assertFilesLocked(app)
+        app.buttons["smb.unlock"].tap()
+        assertFilesLocked(app)
+    }
+
+    @MainActor
+    func testFileBrowserLocksInBackground() throws {
+        let (app, _) = try launchSeries(unlockFilesOnce: true)
+        app.tabBars.buttons["文件"].tap()
+        app.buttons["smb.add"].tap()
+        XCTAssertTrue(app.textFields["smb.host"].waitForExistence(timeout: 5))
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 5))
+        app.activate()
+        assertFilesLocked(app)
+    }
+
+    @MainActor
+    func testFileBrowserLoginForm() throws {
+        let (app, _) = try launchSeries(unlockFilesOnce: true)
         app.tabBars.buttons["文件"].tap()
         XCTAssertTrue(app.buttons["选取文件夹"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.textFields["smb.host"].exists)
@@ -1713,6 +1745,8 @@ extension OfflineTests {
         app.buttons["取消"].firstMatch.tap()
         app.tabBars.buttons["播客"].tap()
         XCTAssertTrue(app.navigationBars.buttons["筛选与设置"].waitForExistence(timeout: 4))
+        app.tabBars.buttons["文件"].tap()
+        assertFilesLocked(app)
     }
 }
 #endif

@@ -23,6 +23,8 @@
         <key>user</key><string>$(SMB_USERNAME)</string>
         <key>shares</key><string>$(SMB_SHARES)</string>
     </dict>
+    <key>NSFaceIDUsageDescription</key>
+    <string>使用面容 ID 解锁「文件」，保护已保存的 SMB 连接和文件内容。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>连接你选择的 Mac 或其他 SMB 服务器，浏览共享文件并加载预览。</string>
     <key>UIDesignRequiresCompatibility</key>

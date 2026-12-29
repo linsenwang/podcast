@@ -229,27 +229,47 @@ private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content)
 }
 
 private struct LibraryTabs: View {
+    private enum Tab { case reader, podcasts, library, files }
+    @Environment(\.scenePhase) private var phase
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
+    @State private var selected = Tab.reader
+    @StateObject private var files = SMBAccess()
     @State private var completing: Feed?
 
     var body: some View {
-        TabView {
+        TabView(selection: $selected) {
             navigation { ReaderHome() }
                 .background { TabPreparation() }
                 .tabItem { Label("阅读", systemImage: "newspaper.fill") }
+                .tag(Tab.reader)
             navigation(showsPlayer: true) { EpisodesView() }
                 .tabItem { Label("播客", systemImage: "antenna.radiowaves.left.and.right") }
+                .tag(Tab.podcasts)
             navigation { CollectionView() }
                 .tabItem { Label("资料库", systemImage: "books.vertical.fill") }
-            navigation { SMBFilesView() }
+                .tag(Tab.library)
+            filesTab
                 .tabItem { Label("文件", systemImage: "folder.fill") }
+                .tag(Tab.files)
         }
+        .onChange(of: selected) { files.update(selected: $0 == .files, phase: phase) }
+        .onChange(of: phase) { files.update(selected: selected == .files, phase: $0) }
+        .modifier(SMBPrivacyCover(enabled: selected == .files))
         .environment(\.pendingShowCompletion, $completing)
         .confirmationDialog("将「\(completing?.title.displayText ?? "")」的所有单集标为已完播？",
                             isPresented: Binding(get: { completing != nil }, set: { if !$0 { completing = nil } }),
                             titleVisibility: .visible, presenting: completing) { feed in
             Button("全部标为已完播") { library.complete(feed) }
+        }
+    }
+
+    // 锁定时移除整个导航栈，防止再次进入时直接恢复子目录或全屏预览。
+    @ViewBuilder private var filesTab: some View {
+        if selected == .files, phase != .background, files.state == .unlocked {
+            navigation { SMBFilesView() }
+        } else {
+            SMBLockView(access: files)
         }
     }
 
