@@ -232,12 +232,7 @@ private struct LibraryTabs: View {
     var body: some View {
         TabView(selection: $selected) {
             navigation { ReaderHome() }
-                .background {
-                    TabPreparation()
-                    if #available(iOS 18, *) {
-                        InstantTabSwitch().frame(width: 0, height: 0).allowsHitTesting(false)
-                    }
-                }
+                .background { TabPreparation() }
                 .tabItem { Label("阅读", systemImage: "newspaper.fill") }
                 .tag(Tab.reader)
             navigation(showsPlayer: true) { EpisodesView() }
@@ -296,7 +291,7 @@ private struct LibraryTabs: View {
         return tabNavigation(content)
             .environment(\.showsMiniPlayer, showsPlayer)
             .overlay(alignment: .bottom) {
-                // 播放栏和渐变背景随播客页一起切换，避免短暂出现在其他标签上。
+                // 播放栏和渐变背景随播客页一起转场，切换标签时由系统统一淡入淡出。
                 ZStack(alignment: .bottom) {
                     Color.clear
                         .frame(height: hasPlayer ? MiniPlayer.height + MiniPlayer.bottomSpacing : 0)
@@ -311,67 +306,6 @@ private struct LibraryTabs: View {
             }
             .onDisappear { library.dismissUndo() }
     }
-}
-
-// iOS 18 起，系统标签转场由 UIKit 驱动，关闭 SwiftUI 动画仍会等待交叉淡化。
-// 只替换当前标签栏的转场，选中回调和重复点击标签等行为继续交给 SwiftUI。
-@available(iOS 18, *)
-private struct InstantTabSwitch: UIViewControllerRepresentable {
-    final class Installer: UIViewController {
-        let proxy = Delegate()
-        weak var tabs: UITabBarController?
-
-        override func viewWillAppear(_ animated: Bool) {
-            super.viewWillAppear(animated)
-            guard let controller = tabBarController, let delegate = controller.delegate,
-                  !(delegate is Delegate) else { return }
-            detach()
-            tabs = controller
-            proxy.original = delegate
-            controller.delegate = proxy
-        }
-
-        func detach() {
-            if let tabs, tabs.delegate === proxy { tabs.delegate = proxy.original }
-            tabs = nil
-        }
-    }
-
-    final class Delegate: NSObject, UITabBarControllerDelegate {
-        weak var original: UITabBarControllerDelegate?
-
-        override func responds(to selector: Selector!) -> Bool {
-            super.responds(to: selector) || original?.responds(to: selector) == true
-        }
-
-        override func forwardingTarget(for selector: Selector!) -> Any? {
-            original?.responds(to: selector) == true ? original : super.forwardingTarget(for: selector)
-        }
-
-        func tabBarController(_ tabBarController: UITabBarController,
-                              animationControllerForTransitionFrom fromVC: UIViewController,
-                              to toVC: UIViewController) -> UIViewControllerAnimatedTransitioning? {
-            Transition()
-        }
-    }
-
-    final class Transition: NSObject, UIViewControllerAnimatedTransitioning {
-        func transitionDuration(using context: UIViewControllerContextTransitioning?) -> TimeInterval { 0 }
-
-        func animateTransition(using context: UIViewControllerContextTransitioning) {
-            guard let view = context.view(forKey: .to), let target = context.viewController(forKey: .to) else {
-                context.completeTransition(false)
-                return
-            }
-            view.frame = context.finalFrame(for: target)
-            context.containerView.addSubview(view)
-            context.completeTransition(!context.transitionWasCancelled)
-        }
-    }
-
-    func makeUIViewController(context: Context) -> Installer { Installer() }
-    func updateUIViewController(_ controller: Installer, context: Context) {}
-    static func dismantleUIViewController(_ controller: Installer, coordinator: ()) { controller.detach() }
 }
 
 // 首次布局搜索栏和设置控件开销较大。在阅读页显示后分开准备，不加载封面或启动管理轮询。
