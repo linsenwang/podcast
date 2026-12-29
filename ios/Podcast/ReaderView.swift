@@ -751,21 +751,18 @@ struct ReaderResults: View {
             if hideRead { retainedIDs.insert(article.id) }
             selected = article
         } label: {
-            HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
-                TimelineCover(dot: article.isRead ? nil : "未读", starred: article.isStarred) {
-                    ReaderThumbnail(article: article, source: source, iconURL: feed?.iconURL)
-                }
-                TimelineText(title: article.title) {
-                    HStack {
-                        Text(source.displayText).lineLimit(1)
-                        Spacer()
-                        if let date = article.date {
-                            if Calendar.current.isDateInToday(date) { Text(date, style: .time) }
-                            else { Text(date, style: .date) }
-                        }
-                    }.font(.footnote).foregroundStyle(.secondary).lineLimit(1)
-                }
-            }.multilineTextAlignment(.leading).contentShape(Rectangle())
+            TimelineRow(title: article.title, dot: article.isRead ? nil : "未读", starred: article.isStarred) {
+                ReaderThumbnail(article: article, source: source, iconURL: feed?.iconURL)
+            } metadata: {
+                HStack {
+                    Text(source.displayText).lineLimit(1)
+                    Spacer()
+                    if let date = article.date {
+                        if Calendar.current.isDateInToday(date) { Text(date, style: .time) }
+                        else { Text(date, style: .date) }
+                    }
+                }.foregroundStyle(.secondary).lineLimit(1)
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel("\(article.title)，\(source)")
@@ -907,8 +904,8 @@ private struct ReaderThumbnail: View {
                     .foregroundColor(.white).shadow(radius: 3)
             }
         }
-        .frame(width: TimelineLayout.thumbnailSize, height: TimelineLayout.thumbnailSize)
-        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: TimelineLayout.thumbnailRadius, style: .continuous))
         .accessibilityHidden(true)
         .onDisappear { loaded = nil }
         .task(id: [cover, icon]) {

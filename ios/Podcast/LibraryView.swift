@@ -799,8 +799,10 @@ struct Placeholder: View {
     }
 }
 
-enum TimelineLayout {
-    static let thumbnailSize: CGFloat = 68
+struct TimelineLayout {
+    static let titleLines = 2
+    static let lineHeightMultiple: CGFloat = 1.5
+    static let thumbnailRadius: CGFloat = 5
     static let textSpacing: CGFloat = 12
     static let margin: CGFloat = 20
 
@@ -810,41 +812,61 @@ enum TimelineLayout {
     }
     // 右侧留白放在行内。缩进整个列表会让系统把侧滑按钮绘成圆角。
     static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin)
-}
 
-struct TimelineText<Metadata: View>: View {
-    let title: String
-    var titleColor: Color = .primary
-    @ViewBuilder let metadata: () -> Metadata
-    @Environment(\.dynamicTypeSize) private var typeSize
-    private let lineSpacing: CGFloat = 6
+    let titleFont: UIFont
+    let metadataFont: UIFont
+    let lineSpacing: CGFloat
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let thumbnailSize: CGFloat
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: lineSpacing) {
-            Text(title.displayText)
-                .font(.headline)
-                .foregroundStyle(titleColor)
-                .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                .lineSpacing(lineSpacing)
-                .padding(.top, typeSize.isAccessibilitySize ? 0 : -2)
-            metadata()
-        }
-        .frame(maxWidth: .infinity, minHeight: typeSize.isAccessibilitySize ? nil : TimelineLayout.thumbnailSize,
-               alignment: .leading)
-        .fixedSize(horizontal: false, vertical: true)
+    init(typeSize: DynamicTypeSize) {
+        let traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(typeSize))
+        titleFont = .preferredFont(forTextStyle: .headline, compatibleWith: traits)
+        metadataFont = .preferredFont(forTextStyle: .footnote, compatibleWith: traits)
+        // SwiftUI 只需要额外的间距，标题基线间距按字号的倍数计算。
+        lineSpacing = max(0, titleFont.pointSize * Self.lineHeightMultiple - titleFont.lineHeight)
+        // 扣除首尾字体自带的留白，让封面对齐两行标题和一行来源的可见边缘。
+        topInset = ceil((titleFont.lineHeight - titleFont.pointSize) / 2)
+        bottomInset = ceil((metadataFont.lineHeight - metadataFont.pointSize) / 2)
+        let titleHeight = (titleFont.lineHeight + lineSpacing) * CGFloat(Self.titleLines)
+        thumbnailSize = (titleHeight + metadataFont.lineHeight - topInset - bottomInset).rounded()
     }
 }
 
-// 蓝点占用列表原有的左边距，切换已读状态时封面和标题保持对齐。
-struct TimelineCover<Artwork: View>: View {
+struct TimelineRow<Artwork: View, Metadata: View>: View {
+    let title: String
+    var titleColor: Color = .primary
     let dot: String?
     var starred = false
     var pinned = false
     var favorite = false
     @ViewBuilder let artwork: () -> Artwork
+    @ViewBuilder let metadata: () -> Metadata
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
+        let layout = TimelineLayout(typeSize: typeSize)
+        let accessible = typeSize.isAccessibilitySize
+        HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
+            cover(size: layout.thumbnailSize)
+            VStack(alignment: .leading, spacing: layout.lineSpacing) {
+                Text(title.displayText)
+                    .font(Font(layout.titleFont))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(accessible ? nil : TimelineLayout.titleLines)
+                    .lineSpacing(layout.lineSpacing)
+                metadata().font(Font(layout.metadataFont))
+            }
+            .padding(.top, accessible ? 0 : -layout.topInset)
+            .padding(.bottom, accessible ? 0 : -layout.bottomInset)
+            .frame(maxWidth: .infinity, minHeight: accessible ? nil : layout.thumbnailSize, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+        }.multilineTextAlignment(.leading).contentShape(Rectangle())
+    }
+
+    // 蓝点占用列表原有的左边距，切换已读状态时封面和标题保持对齐。
+    @ViewBuilder private func cover(size: CGFloat) -> some View {
         if typeSize.isAccessibilitySize {
             VStack(spacing: 4) {
                 statusDot
@@ -853,7 +875,7 @@ struct TimelineCover<Artwork: View>: View {
         } else {
             HStack(alignment: .top, spacing: 0) {
                 ZStack { statusDot }.frame(width: TimelineLayout.margin)
-                artwork().frame(width: TimelineLayout.thumbnailSize, height: TimelineLayout.thumbnailSize)
+                artwork().frame(width: size, height: size)
                     .overlay(alignment: .topLeading) {
                         HStack(spacing: 2) { badges }
                             .padding(3).allowsHitTesting(false)
@@ -1295,43 +1317,41 @@ private struct EpisodeRow: View {
                                  favoritesOnly: favoritesOnly)
                 }
             } label: {
-                HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
-                    TimelineCover(dot: unplayed ? "未收听" : nil, pinned: library.pinned(episode),
-                                  favorite: library.favorite(episode)) {
-                        Cover(episode: episode, radius: 5)
-                    }
-                    TimelineText(title: episode.title,
-                                 titleColor: selected ? .podcast : finished ? .secondary : .primary) {
-                        HStack(spacing: 5) {
-                            if unplayed {
-                                Text(episode.artist.displayText)
-                            } else if selected {
-                                PlaybackIndicator()
-                            } else if finished {
-                                Image(systemName: "checkmark.circle.fill")
-                                Text("已完播")
-                            }
-                            if remaining {
-                                ProgressView(value: elapsed, total: duration)
-                                    .frame(maxWidth: 42).accessibilityHidden(true)
-                            }
-                            if duration > 0 {
-                                Text(remaining ? "剩余 " + length(duration - elapsed) : length(duration))
-                                    .minimumScaleFactor(0.82).layoutPriority(1)
-                            }
-                            if !offline || item?.ready == true { DownloadStatus(episode: episode) }
-                            Spacer(minLength: 0)
-                            if episode.published > 0 && !offline {
-                                Text(date).minimumScaleFactor(0.82).layoutPriority(2)
-                            } else if offline, let item, item.ready {
-                                Text(fileSize(item.bytes)).layoutPriority(2)
-                            }
-                        }.lineLimit(1).font(.footnote).foregroundStyle(.secondary)
-                        if offline, let item, !item.ready {
-                            TransferStatus(item: item, transfer: downloads.progress)
+                TimelineRow(title: episode.title,
+                            titleColor: selected ? .podcast : finished ? .secondary : .primary,
+                            dot: unplayed ? "未收听" : nil, pinned: library.pinned(episode),
+                            favorite: library.favorite(episode)) {
+                    Cover(episode: episode, radius: TimelineLayout.thumbnailRadius)
+                } metadata: {
+                    HStack(spacing: 5) {
+                        if unplayed {
+                            Text(episode.artist.displayText)
+                        } else if selected {
+                            PlaybackIndicator()
+                        } else if finished {
+                            Image(systemName: "checkmark.circle.fill")
+                            Text("已完播")
                         }
+                        if remaining {
+                            ProgressView(value: elapsed, total: duration)
+                                .frame(maxWidth: 42).accessibilityHidden(true)
+                        }
+                        if duration > 0 {
+                            Text(remaining ? "剩余 " + length(duration - elapsed) : length(duration))
+                                .minimumScaleFactor(0.82).layoutPriority(1)
+                        }
+                        if !offline || item?.ready == true { DownloadStatus(episode: episode) }
+                        Spacer(minLength: 0)
+                        if episode.published > 0 && !offline {
+                            Text(date).minimumScaleFactor(0.82).layoutPriority(2)
+                        } else if offline, let item, item.ready {
+                            Text(fileSize(item.bytes)).layoutPriority(2)
+                        }
+                    }.lineLimit(1).foregroundStyle(.secondary)
+                    if offline, let item, !item.ready {
+                        TransferStatus(item: item, transfer: downloads.progress)
                     }
-                }.multilineTextAlignment(.leading).contentShape(Rectangle())
+                }
             }.buttonStyle(.plain).accessibilityIdentifier("episode." + episode.id)
                 .disabled(offline && item?.ready != true && item?.error == nil)
                 .accessibilityHint(offline && item?.ready != true ? "重新下载" :
