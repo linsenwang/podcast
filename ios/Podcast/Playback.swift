@@ -1,3 +1,4 @@
+import Accelerate
 import AVFoundation
 import MediaPlayer
 import MediaToolbox
@@ -44,64 +45,123 @@ struct PlaybackSnapshot {
     let error: String?
     let progress: [Bookmark]
 
-    var volumeLimit: Double { Double(PodcastGain.maximum(mixing: mixesWithMusic)) }
+    var volumeLimit: Double { Double(PlaybackGain.maximum(mixing: mixesWithMusic)) }
 }
 
-private final class PodcastGain {
+// 播客使用固定增益，文件视频按音量动态调整。每条音轨独立保存增益，声道之间共用。
+final class PlaybackGain {
+    enum Mode {
+        case fixed(Float)
+        case leveling
+    }
+
     static func maximum(mixing: Bool) -> Float { mixing ? 3 : 1 }
 
     private let lock = NSLock()
-    private var gain: Float = 1
+    private var mode: Mode = .fixed(1)
 
-    func update(_ gain: Float) {
+    func update(_ mode: Mode) {
         lock.lock()
-        self.gain = gain
+        self.mode = mode
         lock.unlock()
     }
 
-    private final class TapState {
-        let control: PodcastGain
-        var gain: Float = 1
-        var supportsFormat = false
+    final class TapState {
+        private let control: PlaybackGain
+        private var mode: Mode = .fixed(1)
+        private var gain: Float = 1
+        private var sampleRate: Float = 0
 
-        init(_ control: PodcastGain) { self.control = control }
+        init(_ control: PlaybackGain) { self.control = control }
 
         func prepare(_ format: AudioStreamBasicDescription) {
-            supportsFormat = format.mFormatID == kAudioFormatLinearPCM
+            let supported = format.mFormatID == kAudioFormatLinearPCM
                 && format.mBitsPerChannel == 32
                 && format.mFormatFlags & kAudioFormatFlagIsFloat != 0
                 && format.mFormatFlags & kAudioFormatFlagIsBigEndian == 0
+            sampleRate = supported ? Float(format.mSampleRate) : 0
+            gain = 1
         }
 
         func process(_ buffers: UnsafeMutablePointer<AudioBufferList>, frames: CMItemCount) {
-            guard supportsFormat, frames > 0 else { return }
+            guard sampleRate > 0, frames > 0 else { return }
             // 渲染线程不能等待 UI 写入音量，下一个音频块再读取即可。
             if control.lock.try() {
-                gain = control.gain
+                mode = control.mode
                 control.lock.unlock()
             }
-            guard gain > 1 else { return }
-            for buffer in UnsafeMutableAudioBufferListPointer(buffers) {
+            let audio = UnsafeMutableAudioBufferListPointer(buffers)
+            let start: Float
+            switch mode {
+            case .fixed(let value):
+                gain = value
+                guard value > 1 else { return }
+                start = value
+            case .leveling:
+                start = gain
+                gain = nextGain(audio, frames: frames)
+            }
+            let step = (gain - start) / Float(frames)
+            for buffer in audio {
                 guard let data = buffer.mData else { continue }
                 let samples = data.assumingMemoryBound(to: Float.self)
-                let count = min(frames * Int(buffer.mNumberChannels), Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
-                for index in 0..<count {
-                    let sample = samples[index] * gain
-                    let magnitude = abs(sample)
-                    if magnitude <= 0.8 {
-                        samples[index] = sample
-                    } else {
-                        // 软限幅，避免放大后直接削平峰值。
-                        let excess = magnitude - 0.8
-                        let limited = 0.8 + 0.2 * (excess / (0.2 + excess))
-                        samples[index] = sample < 0 ? -limited : limited
+                let channels = Int(buffer.mNumberChannels)
+                guard channels > 0 else { continue }
+                let count = min(frames, Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride / channels)
+                for frame in 0..<count {
+                    let scale = start + step * Float(frame + 1)
+                    for channel in 0..<channels {
+                        let index = frame * channels + channel
+                        samples[index] = Self.limit(samples[index] * scale)
                     }
                 }
             }
         }
+
+        private func nextGain(_ audio: UnsafeMutableAudioBufferListPointer, frames: Int) -> Float {
+            var energy: Float = 0
+            var count = 0
+            for buffer in audio {
+                guard let data = buffer.mData else { continue }
+                let n = min(frames * Int(buffer.mNumberChannels), Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
+                guard n > 0 else { continue }
+                var sum: Float = 0
+                vDSP_svesq(data.assumingMemoryBound(to: Float.self), 1, &sum, vDSP_Length(n))
+                energy += sum
+                count += n
+            }
+            guard count > 0, energy.isFinite else { return gain }
+            // 以约 -18 dBFS 为中心做 2:1 压缩。近乎静音时回到原声，避免持续放大底噪。
+            let rms = sqrt(energy / Float(count))
+            let target: Float = rms < 0.004 ? 1 : min(3, sqrt(0.125 / rms))
+            // 快速压低突发响声，缓慢恢复，块内逐帧插值以免增益跳变。
+            let seconds: Float = target < gain ? 0.012 : 0.4
+            return target + (gain - target) * exp(-Float(frames) / (sampleRate * seconds))
+        }
+
+        private static func limit(_ sample: Float) -> Float {
+            let magnitude = abs(sample)
+            guard magnitude > 0.8 else { return sample }
+            // 软限幅，避免放大后直接削平峰值。
+            let excess = magnitude - 0.8
+            let limited = 0.8 + 0.2 * (excess / (0.2 + excess))
+            return sample < 0 ? -limited : limited
+        }
     }
 
-    func mixInput(for track: AVAssetTrack) -> AVMutableAudioMixInputParameters? {
+    @MainActor
+    func install(on player: AVPlayer) async {
+        guard !Task.isCancelled, let item = player.currentItem, item.audioMix == nil,
+              let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+              !Task.isCancelled, player.currentItem === item else { return }
+        let inputs = tracks.compactMap { mixInput(for: $0) }
+        guard !inputs.isEmpty else { return }
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = inputs
+        item.audioMix = mix
+    }
+
+    private func mixInput(for track: AVAssetTrack) -> AVMutableAudioMixInputParameters? {
         let state = TapState(self)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -190,7 +250,7 @@ final class Playback {
     private let defaults: UserDefaults
     private let session: AVAudioSession?
     private let nowPlaying: MPNowPlayingInfoCenter?
-    private let gain = PodcastGain()
+    private let gain = PlaybackGain()
     private var player = AVPlayer()
     private var stored = StoredState()
     private var itemStatus: NSKeyValueObservation?
@@ -238,7 +298,7 @@ final class Playback {
         nowPlaying = session == nil ? nil : .default()
         mixesWithMusic = defaults.bool(forKey: mixingKey)
         if let savedVolume = defaults.object(forKey: volumeKey) as? NSNumber,
-           (0...PodcastGain.maximum(mixing: true)).contains(savedVolume.floatValue) {
+           (0...PlaybackGain.maximum(mixing: true)).contains(savedVolume.floatValue) {
             volume = savedVolume.floatValue
         }
         applyVolume()
@@ -435,7 +495,7 @@ final class Playback {
 
     func setVolume(_ value: Double) {
         guard value.isFinite else { return }
-        let clamped = min(Float(max(value, 0)), PodcastGain.maximum(mixing: mixesWithMusic))
+        let clamped = min(Float(max(value, 0)), PlaybackGain.maximum(mixing: mixesWithMusic))
         guard volume != clamped else { return }
         volume = clamped
         applyVolume()
@@ -443,25 +503,19 @@ final class Playback {
     }
 
     private func applyVolume() {
-        volume = min(volume, PodcastGain.maximum(mixing: mixesWithMusic))
+        volume = min(volume, PlaybackGain.maximum(mixing: mixesWithMusic))
         defaults.set(volume, forKey: volumeKey)
         player.volume = min(volume, 1)
-        gain.update(max(volume, 1))
+        gain.update(.fixed(max(volume, 1)))
         prepareBoostIfNeeded()
     }
 
     // 普通音量直接交给 AVPlayer。第一次超过 100% 才读取音轨、安装处理回调，
     // 本集内继续拖动音量时复用同一个 tap，避免反复重建音频链路。
     private func prepareBoostIfNeeded() {
-        guard volume > 1, audioMixTask == nil, let item = player.currentItem else { return }
-        audioMixTask = Task { [weak self, weak item] in
-            guard !Task.isCancelled, let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
-                  !Task.isCancelled, let self, self.player.currentItem === item else { return }
-            let inputs = tracks.compactMap { self.gain.mixInput(for: $0) }
-            guard !inputs.isEmpty else { return }
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = inputs
-            item.audioMix = mix
+        guard volume > 1, audioMixTask == nil, player.currentItem != nil else { return }
+        audioMixTask = Task { [gain, weak player] in
+            if let player { await gain.install(on: player) }
         }
     }
 

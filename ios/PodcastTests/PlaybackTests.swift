@@ -5,6 +5,66 @@ import XCTest
 
 @MainActor
 final class PlaybackTests: XCTestCase {
+    func testMovieLevelingBalancesVolumeAndPreservesStereo() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let audio = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        audio.frameLength = 480
+        let channels = try XCTUnwrap(audio.floatChannelData)
+        let control = PlaybackGain()
+        let tap = PlaybackGain.TapState(control)
+        tap.prepare(format.streamDescription.pointee)
+        func render(_ level: Float, blocks: Int) -> Float {
+            for _ in 0..<blocks {
+                channels[0].update(repeating: level, count: 480)
+                channels[1].update(repeating: -level / 2, count: 480)
+                tap.process(audio.mutableAudioBufferList, frames: 480)
+            }
+            return channels[0][479]
+        }
+
+        control.update(.leveling)
+        let quiet = render(0.025, blocks: 100)
+        XCTAssertGreaterThan(quiet, 0.05)
+        XCTAssertEqual(channels[1][479], -quiet / 2, accuracy: 0.00001)
+        let loud = render(0.8, blocks: 10)
+        XCTAssertLessThan(loud, 0.5)
+        XCTAssertEqual(channels[1][479], -loud / 2, accuracy: 0.00001)
+        XCTAssertEqual(render(0, blocks: 1), 0)
+
+        control.update(.fixed(1))
+        XCTAssertEqual(render(0.95, blocks: 1), 0.95)
+        XCTAssertEqual(channels[0][0], 0.95)
+        control.update(.leveling)
+        XCTAssertGreaterThan(render(0.025, blocks: 100), 0.05)
+    }
+
+    func testMovieLevelingLimitsPeaksAndLeavesInterleavedChannelsAligned() throws {
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100,
+                                                 channels: 2, interleaved: true))
+        let audio = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441))
+        audio.frameLength = 441
+        let samples = try XCTUnwrap(audio.floatChannelData)[0]
+        let control = PlaybackGain()
+        let tap = PlaybackGain.TapState(control)
+        tap.prepare(format.streamDescription.pointee)
+        control.update(.leveling)
+        for _ in 0..<100 {
+            samples.update(repeating: 0.02, count: 882)
+            tap.process(audio.mutableAudioBufferList, frames: 441)
+        }
+        samples.update(repeating: 1, count: 882)
+        samples[1] = -1
+        tap.process(audio.mutableAudioBufferList, frames: 441)
+        XCTAssertEqual(samples[0], -samples[1])
+        XCTAssertLessThan(samples[0], 1)
+        XCTAssertGreaterThan(samples[0], 0.8)
+        XCTAssertEqual(samples[880], samples[881])
+        control.update(.fixed(2))
+        samples.update(repeating: 0.2, count: 882)
+        tap.process(audio.mutableAudioBufferList, frames: 441)
+        XCTAssertEqual(samples[881], 0.4)
+    }
+
     private func episode(_ id: String, at position: Double = 0, title: String? = nil, duration: Double = 100) -> Episode {
         Episode(id: id, url: URL(string: "https://example.invalid/\(title ?? id).mp3")!,
                 title: title ?? id, artist: "播客", artwork: nil, duration: duration, published: 0, position: position)

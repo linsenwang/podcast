@@ -787,6 +787,8 @@ private struct SMBMoviePlayer: View {
     @State private var zoomed = false
     @State private var zoomCommand = 0
     @AppStorage("smbLoopMovie") private var loop = true
+    @AppStorage("smb.video.leveling") private var leveling = true
+    @State private var audioGain = PlaybackGain()
 
     var body: some View {
         GeometryReader { proxy in
@@ -801,6 +803,11 @@ private struct SMBMoviePlayer: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.27), value: orientation.manualLandscape)
         }
         .modifier(MovieSystemOverlays(controls: controls))
+        .task(id: leveling) {
+            // 关闭时让原声通过，重新开启时复用当前视频的音频回调。
+            audioGain.update(leveling ? .leveling : .fixed(1))
+            if leveling { await audioGain.install(on: player) }
+        }
         .onReceive(player.publisher(for: \.rate).receive(on: DispatchQueue.main)) { playing = $0 != 0 }
         .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { status in
             waiting = status == .waitingToPlayAtSpecifiedRate
@@ -856,6 +863,19 @@ private struct SMBMoviePlayer: View {
                             }
                             .accessibilityLabel(zoomed ? "恢复适屏" : "铺满屏幕")
                             .accessibilityIdentifier("smb.video.fit")
+                            Button {
+                                lastTouch = Date()
+                                leveling.toggle()
+                            } label: {
+                                Text("音量均衡")
+                                    .font(.system(size: 13, weight: .semibold)).fixedSize()
+                                    .foregroundColor(leveling ? .black : .white.opacity(0.75))
+                                    .padding(.horizontal, 8).frame(height: 28)
+                                    .background(leveling ? Color.white : .clear, in: Capsule())
+                                    .frame(height: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityValue(leveling ? "已开启" : "已关闭")
+                            .accessibilityIdentifier("smb.video.leveling")
                             Button {
                                 lastTouch = Date()
                                 loop.toggle()
