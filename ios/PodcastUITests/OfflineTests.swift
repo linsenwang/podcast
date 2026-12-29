@@ -1708,6 +1708,39 @@ extension OfflineTests {
     }
 
     @MainActor
+    func testFileBrowserScrollIndicator() throws {
+        continueAfterFailure = false
+        let listener = try server(title: "浏览测试")
+        defer { listener.cancel() }
+        let app = XCUIApplication()
+        app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+        app.launchEnvironment["PODCAST_TEST_SMB_AUTH"] = "once"
+        app.launchEnvironment["PODCAST_TEST_SMB_DIRECTORY"] = "1"
+        for mode in ["列表", "方形", "原比例"] {
+            app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-downloadLatest", "NO",
+                                   "-smb.showAll", "YES", "-smb.newestFirst", "NO",
+                                   "-smb.grid", mode == "列表" ? "NO" : "YES",
+                                   "-smb.square", mode == "方形" ? "YES" : "NO"]
+            app.launch()
+            app.tabBars.buttons["文件"].tap()
+            XCTAssertTrue(app.buttons["记录1.txt"].waitForExistence(timeout: 6))
+            app.dragScrollIndicatorToBottom(title: "测试目录")
+            let last = app.buttons["记录180.txt"]
+            XCTAssertTrue(last.waitForExistence(timeout: 3) && last.isHittable, mode)
+
+            // 末尾的文件计数也在滚动区域内。从滑块下端直接向上拖回首项。
+            let origin = app.coordinate(withNormalizedOffset: .zero)
+            let x = app.frame.width - 5
+            let bottom = app.tabBars.firstMatch.frame.minY
+            let thumb = origin.withOffset(CGVector(dx: x, dy: bottom - 24))
+            let top = origin.withOffset(CGVector(dx: x, dy: 64))
+            thumb.press(forDuration: 0.05, thenDragTo: top, withVelocity: .fast, thenHoldForDuration: 0.2)
+            let first = app.buttons["记录1.txt"]
+            XCTAssertTrue(first.waitForExistence(timeout: 3) && first.isHittable, mode)
+        }
+    }
+
+    @MainActor
     func testFileBrowserRequiresBiometrics() throws {
         // 临时模拟器没有录入生物识别信息。
         let (app, _) = try launchSeries()
