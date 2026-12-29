@@ -1,35 +1,36 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-// 首页只有当天文章。订阅管理和历史文章由资料库进入，共用同一个 ReaderStore。
+// 首页显示最近 24 小时的文章。订阅管理和历史文章由资料库进入，共用同一个 ReaderStore。
 struct ReaderHome: View {
     @EnvironmentObject private var store: ReaderStore
     @Environment(\.scenePhase) private var phase
-    @State private var day = Date()
+    @State private var now = Date()
     @State private var onlyUnread = true
 
     var body: some View {
-        let calendar = Calendar.current
-        let today = store.articles(on: day, calendar: calendar)
-        let hasUnread = today.contains { !$0.isRead }
+        let recent = store.recentArticles(endingAt: now)
+        let hasUnread = recent.contains { !$0.isRead }
         let filtering = onlyUnread && hasUnread
-        ReaderResults(store: store, articles: today,
-                      search: "", showMarkAll: true, today: true, hideRead: filtering)
+        ReaderResults(store: store, articles: recent,
+                      search: "", showMarkAll: true, recentOnly: true, hideRead: filtering)
             .navigationTitle("阅读").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     TimelineFilter(active: filtering) { onlyUnread.toggle() }
-                        .accessibilityLabel(filtering ? "显示今天全部文章" : "只显示今天未读文章")
+                        .accessibilityLabel(filtering ? "显示最近 24 小时的全部文章" : "只显示最近 24 小时的未读文章")
                         .accessibilityIdentifier("reader.todayFilter")
                         .disabled(!hasUnread)
                 }
             }
             .onChange(of: hasUnread) { if !$0 { onlyUnread = true } }
-            .onChange(of: calendar.startOfDay(for: day)) { _ in onlyUnread = true }
+            .onAppear { now = Date() }
+            .onChange(of: store.contentRevision) { _ in now = Date() }
+            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
-                day = Date()
+                now = Date()
             }
-            .onChange(of: phase) { if $0 == .active { day = Date() } }
+            .onChange(of: phase) { if $0 == .active { now = Date() } }
     }
 }
 
@@ -122,6 +123,7 @@ struct ReaderLibrary: View {
                     }.pickerStyle(.menu)
                     Divider()
                     Toggle("显示本机订阅", isOn: $store.showLocal)
+                        .disabled(!store.loaded)
                         .accessibilityIdentifier("reader.showLocal")
                     importButton.disabled(store.busy)
                 } label: { Image(systemName: "gear").frame(width: 40, height: 36) }
@@ -594,13 +596,14 @@ struct ReaderResults: View {
     var sources: [ReaderFeed] = []
     var podcasts: PodcastSearchSections?
     var showMarkAll = false
-    var today = false
+    var recentOnly = false
     var starredOnly = false
     var hideRead = false
     var feedURL: URL?
     var author: String?
     @State private var matches: (query: ArticleSearch, offsets: [Int])?
     @State private var selected: ReaderArticle?
+    @State private var showingAll = false
     // 当前列表中刚读过或手动标为已读的文章保留到刷新，状态和计数立即更新。
     @State private var retainedIDs: Set<ReaderArticle.ID> = []
     @State private var selectedSource: (url: URL, author: String?)?
@@ -618,11 +621,28 @@ struct ReaderResults: View {
                     .frame(maxWidth: .infinity).padding(.vertical, 24)
                     .listRowSeparator(.hidden)
             } else if visible.isEmpty && sources.isEmpty && podcasts?.isEmpty != false {
-                if store.busy && search.isEmpty {
+                if search.isEmpty && !store.loaded && store.notice == nil {
+                    ProgressView().accessibilityLabel("正在读取本地文章")
+                        .frame(maxWidth: .infinity).padding(.vertical, 60)
+                        .listRowSeparator(.hidden)
+                } else if recentOnly && !store.articles.isEmpty {
+                    VStack(spacing: 12) {
+                        Text("最近 24 小时暂无文章").font(.headline)
+                        if store.busy {
+                            ProgressView("正在刷新订阅…").controlSize(.small)
+                        } else if let notice = store.notice {
+                            Text(notice).font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Button("查看全部文章") { showingAll = true }
+                            .buttonStyle(.borderless).accessibilityIdentifier("reader.history")
+                    }
+                    .frame(maxWidth: .infinity).padding(.vertical, 60)
+                    .listRowSeparator(.hidden)
+                } else if store.busy && search.isEmpty {
                     ProgressView("正在刷新…").frame(maxWidth: .infinity).padding(.vertical, 60)
                         .listRowSeparator(.hidden)
                 } else if search.isEmpty {
-                    Placeholder(symbol: today ? "sun.max" : "newspaper", title: today ? "今天暂无文章" : "暂无文章",
+                    Placeholder(symbol: recentOnly ? "clock" : "newspaper", title: recentOnly ? "最近 24 小时暂无文章" : "暂无文章",
                                 detail: store.notice ?? (store.connected || !store.feeds.isEmpty ? "下拉刷新订阅" : "在「资料库」的「阅读」中登录 FreshRSS 或添加订阅"))
                         .listRowSeparator(.hidden)
                 } else {
@@ -664,6 +684,14 @@ struct ReaderResults: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 if showMarkAll { markAllButton(visible) }
+            }
+        }
+        // 刷新得到新文章后，空状态入口消失也不要关闭已打开的历史列表。
+        .background {
+            if recentOnly {
+                NavigationLink(isActive: $showingAll) {
+                    ReaderTimeline(store: store, title: ReaderScope.all.title)
+                } label: { EmptyView() }
             }
         }
         // 刷新或切换筛选时，详情的导航状态独立于列表行。
@@ -713,7 +741,7 @@ struct ReaderResults: View {
                 .foregroundStyle(Color.control(active: hasUnread))
         }
         .accessibilityLabel("全部标为已读").accessibilityIdentifier("reader.markAll")
-        .disabled(!hasUnread)
+        .disabled(!store.loaded || !hasUnread)
     }
 
     // 固定缩略图列宽，让无图文章和图片加载前后的标题保持对齐。

@@ -7,7 +7,7 @@ final class ReaderTests: XCTestCase {
     private func server(feedTitle: String, media: (image: XCTestExpectation, frame: XCTestExpectation)? = nil,
                         extraHTML: String = "", video: Data? = nil, cover: XCTestExpectation? = nil,
                         repeatedCover: XCTestExpectation? = nil, articleBase: String = "https://example.org",
-                        extraArticles: Int = 0) throws -> NWListener {
+                        extraArticles: Int = 0, articleAge: TimeInterval = 0) throws -> NWListener {
         // 列表只取 src，正文使用 srcset，避免缩略图请求误报为网页中的图片。
         let markup = media == nil ? extraHTML : """
             <img src="/thumb.png" srcset="/coast.png 1x" alt="海边日出">
@@ -30,11 +30,10 @@ final class ReaderTests: XCTestCase {
             <body style="background:#113551;color:white;text-align:center;font:20px 'PingFang SC', sans-serif;padding:30px">
             <p>今日潮汐</p><p>06:24 满潮 ・ 12:41 低潮</p></body>
             """.utf8)
-        let now = Date()
+        let now = Date().addingTimeInterval(-articleAge)
         let dates = ISO8601DateFormatter()
-        let today = Calendar.current.startOfDay(for: now)
         let articles = (0..<extraArticles).map { index in
-            let date = dates.string(from: today.addingTimeInterval(Double(index)))
+            let date = dates.string(from: now.addingTimeInterval(Double(index - extraArticles) - 2))
             return """
                 <item><guid isPermaLink="false">extra-\(index)</guid>
                   <title>沿岸记录第\(index)篇</title><pubDate>\(date)</pubDate>
@@ -56,13 +55,13 @@ final class ReaderTests: XCTestCase {
               <item>
                 <guid isPermaLink="false">story-2</guid>
                 <title>潮汐表里的时间</title><author>海洋气象台</author><link>\(articleBase)/tides</link>
-                <pubDate>\(dates.string(from: max(today, now.addingTimeInterval(-1))))</pubDate>
+                <pubDate>\(dates.string(from: now.addingTimeInterval(-1)))</pubDate>
                 <description>昨天的潮水比今天早到了五十分钟。</description>
               </item>
               <item>
                 <guid isPermaLink="false">story-3</guid>
                 <title>远航的渔船</title><author>岸边观察</author><link>\(articleBase)/boats</link>
-                <pubDate>\(dates.string(from: today.addingTimeInterval(-3600)))</pubDate>
+                <pubDate>\(dates.string(from: now.addingTimeInterval(-25 * 3600)))</pubDate>
                 <description><![CDATA[<p>夜里，渔船陆续离港。</p>]]></description>
               </item>
               \(articles)
@@ -670,10 +669,28 @@ final class ReaderTests: XCTestCase {
     }
 
     @MainActor
+    func testOlderCacheIsAvailableFromEmptyHomeOffline() throws {
+        continueAfterFailure = false
+        let title = "海岸旧闻"
+        let listener = try server(feedTitle: title, articleAge: 25 * 3600)
+        defer { listener.cancel() }
+        let (app, _, article) = try subscribe(listener, title: title)
+        app.terminate()
+        listener.cancel()
+        launchReader(app)
+        let history = app.buttons["reader.history"]
+        XCTAssertTrue(history.waitForExistence(timeout: 5))
+        XCTAssertFalse(article.exists)
+        history.tap()
+        XCTAssertTrue(app.navigationBars["全部文章"].waitForExistence(timeout: 5))
+        XCTAssertTrue(article.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
     func testSubscribeReadStarAndUnsubscribeOffline() throws {
         continueAfterFailure = false
         let title = "海岸周刊"
-        let listener = try server(feedTitle: title)
+        let listener = try server(feedTitle: title, articleAge: 23 * 3600)
         defer { listener.cancel() }
         let (app, feed, article) = try subscribe(listener, title: title)
         capture("ReaderFeeds")

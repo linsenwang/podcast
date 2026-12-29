@@ -23,6 +23,10 @@ struct ReaderArticle: Codable, Identifiable, Equatable {
 
     var id: String { feedURL.absoluteString + "\n" + guid }
     var sortDate: Date { date ?? received }
+
+    static func homeWindow(endingAt now: Date = Date()) -> ClosedRange<Date> {
+        now.addingTimeInterval(-86_400)...now
+    }
 }
 
 struct ReaderFeed: Codable, Identifiable, Equatable {
@@ -112,13 +116,23 @@ final class ReaderFiles: @unchecked Sendable {
             .appendingPathComponent(folder, isDirectory: true)
     }
 
-    func load() async throws -> (feeds: [ReaderFeed], skipped: Int) {
+    struct FirstPage {
+        let showLocal: Bool
+        let connected: Bool
+        let publish: @MainActor @Sendable ([ReaderFeed]) -> Void
+    }
+
+    // 首批和最终结果按顺序交付。返回值仅含尚未交付的完整订阅，避免覆盖加载期间的阅读操作。
+    func load(firstPage: FirstPage? = nil) async throws -> (feeds: [ReaderFeed], skipped: Int) {
         try await withCheckedThrowingContinuation { continuation in
-            queue.async { continuation.resume(with: Result { try self.loadFiles() }) }
+            queue.async {
+                let result = Result { try self.loadFiles(firstPage: firstPage) }
+                DispatchQueue.main.async { continuation.resume(with: result) }
+            }
         }
     }
 
-    private func loadFiles() throws -> (feeds: [ReaderFeed], skipped: Int) {
+    private func loadFiles(firstPage: FirstPage?) throws -> (feeds: [ReaderFeed], skipped: Int) {
         let files = FileManager.default
         try files.createDirectory(at: directory, withIntermediateDirectories: true)
         let urls = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.contentModificationDateKey])
@@ -136,7 +150,11 @@ final class ReaderFiles: @unchecked Sendable {
         var copies: [UUID: [URL]] = [:]
         var feeds: [ReaderFeed] = []
         var skipped = 0
-        for (url, _) in cached {
+        let window = ReaderArticle.homeWindow()
+        var firstPage = firstPage
+        var recentCount = 0
+        for (index, entry) in cached.enumerated() {
+            let url = entry.url
             // 文件受保护等暂时性读错误仍应抛出，避免在无法读取原文件时重复创建订阅。
             let data = try Data(contentsOf: url, options: .mappedIfSafe)
             guard var feed = try? decoder.decode(ReaderFeed.self, from: data), feed.hasValidAddress,
@@ -156,6 +174,20 @@ final class ReaderFiles: @unchecked Sendable {
             var guids = Set<String>()
             feed.articles.removeAll { $0.feedURL != source || !guids.insert($0.guid).inserted }
             feeds.append(feed)
+            // 最近保存的源排在前面。凑够一屏或已读过 8 个源时先显示最近 24 小时的内容，只额外排序一次。
+            if let page = firstPage, index + 1 < cached.count {
+                if feed.remoteID == nil ? page.showLocal : page.connected {
+                    for article in feed.articles where window.contains(article.sortDate) {
+                        recentCount += 1
+                    }
+                }
+                if recentCount >= 8 || (recentCount > 0 && feeds.count >= 8) {
+                    let batch = feeds
+                    DispatchQueue.main.async { page.publish(batch) }
+                    feeds = []
+                    firstPage = nil
+                }
+            }
         }
         duplicates = copies
         return (feeds, skipped)
@@ -316,7 +348,7 @@ final class ReaderStore: ObservableObject {
     private let files: ReaderFiles
     private let defaults: UserDefaults
     private let fetch: @Sendable (URL, Bool) async throws -> ReaderFeed
-    private var loaded = false
+    @Published private(set) var loaded = false
     private var restoringSession = true
     private var syncingRemote = false
     private var lastRefresh = Date.distantPast
@@ -355,24 +387,6 @@ final class ReaderStore: ObservableObject {
             busy = true
             defer { busy = false }
             notice = nil
-            if !loaded {
-                do {
-                    let saved = try await files.load()
-                    local = saved.feeds.filter { $0.remoteID == nil }
-                    remote = saved.feeds.filter { $0.remoteID != nil }
-                    if !restorePending() {
-                        warnings.append("部分 FreshRSS 更改无法恢复，原始记录已保留。")
-                    }
-                    if saved.skipped > 0 {
-                        warnings.append("已跳过 \(saved.skipped) 个损坏或重复的订阅缓存，原文件已保留。")
-                    }
-                    showLocal = defaults.bool(forKey: files.namespace + ".showLocal")
-                    loaded = true
-                } catch {
-                    notice = error.localizedDescription
-                    return
-                }
-            }
             // 锁屏导致钥匙串暂不可读时仍展示本机内容，下一次回到前台再恢复登录。
             do {
                 if client == nil, files.namespace == "Reader", let auth = try FreshSession.load() {
@@ -384,6 +398,30 @@ final class ReaderStore: ObservableObject {
             } catch {
                 warnings.append(error.localizedDescription)
             }
+            if !loaded {
+                showLocal = defaults.bool(forKey: files.namespace + ".showLocal")
+                if !restorePending() {
+                    warnings.append("部分 FreshRSS 更改无法恢复，原始记录已保留。")
+                }
+                do {
+                    let page = ReaderFiles.FirstPage(showLocal: showLocal, connected: connected) { [self] feeds in
+                        appendCache(feeds)
+                        rebuild()
+                    }
+                    let saved = try await files.load(firstPage: page)
+                    appendCache(saved.feeds)
+                    if saved.skipped > 0 {
+                        warnings.append("已跳过 \(saved.skipped) 个损坏或重复的订阅缓存，原文件已保留。")
+                    }
+                    loaded = true
+                } catch {
+                    local = []
+                    remote = []
+                    rebuild()
+                    notice = error.localizedDescription
+                    return
+                }
+            }
             rebuild()
         }
         if !Task.isCancelled {
@@ -393,23 +431,25 @@ final class ReaderStore: ObservableObject {
         for warning in warnings { report(warning) }
     }
 
-    // 文章按时间倒序排列，按日查询只需定位两条边界。夏令时切换日不能假定为 24 小时。
-    func articles(on day: Date, calendar: Calendar = .current) -> [ReaderArticle] {
-        guard let interval = calendar.dateInterval(of: .day, for: day) else { return [] }
-        func firstBefore(_ date: Date) -> Int {
+    // 按实际经过的 24 小时筛选，不受午夜、时区和夏令时切换影响。
+    func recentArticles(endingAt now: Date = Date()) -> [ReaderArticle] {
+        let window = ReaderArticle.homeWindow(endingAt: now)
+        func firstIndex(where matches: (Date) -> Bool) -> Int {
             var low = 0, high = articles.count
             while low < high {
                 let mid = low + (high - low) / 2
-                if articles[mid].sortDate >= date { low = mid + 1 }
-                else { high = mid }
+                if matches(articles[mid].sortDate) { high = mid }
+                else { low = mid + 1 }
             }
             return low
         }
-        return Array(articles[firstBefore(interval.end)..<firstBefore(interval.start)])
+        let start = firstIndex { $0 <= window.upperBound }
+        let end = firstIndex { $0 < window.lowerBound }
+        return Array(articles[start..<end])
     }
 
     private func rebuild() {
-        if files.namespace == "Reader", !restoringSession {
+        if loaded, files.namespace == "Reader", !restoringSession {
             let enabled = connected || (showLocal && !local.isEmpty)
             if Self.backgroundEnabled != enabled { Self.backgroundEnabled = enabled }
         }
@@ -552,7 +592,8 @@ final class ReaderStore: ObservableObject {
     }
 
     func refresh() async {
-        guard loaded, !busy else { return }
+        guard !busy else { return }
+        guard loaded else { await open(force: true); return }
         busy = true
         defer { busy = false }
         notice = nil
@@ -692,7 +733,7 @@ final class ReaderStore: ObservableObject {
         if !updated.isEmpty { feeds = feeds.map { updated[$0.url] ?? $0 } }
         if needPush {
             savePending()
-            if !syncingRemote { schedulePush() }
+            if loaded && !syncingRemote { schedulePush() }
         }
     }
 
@@ -708,15 +749,20 @@ final class ReaderStore: ObservableObject {
             guard let change = entry.change, change.guid == key, change.read != nil || change.starred != nil else { continue }
             pending[key] = change
         }
+        if pending.count == entries?.count { return true }
+        defaults.set(data, forKey: backupKey)
+        return false
+    }
+
+    private func appendCache(_ feeds: [ReaderFeed]) {
+        local.append(contentsOf: feeds.filter { $0.remoteID == nil })
+        remote.append(contentsOf: feeds.filter { $0.remoteID != nil })
         if !pending.isEmpty {
             // 上次可能在偏好落盘后、订阅文件写完之前被系统终止。先修复缓存再提交更改。
             let cached = remote
             applyPending()
             for i in remote.indices where cached[i] != remote[i] { persist(remote[i]) }
         }
-        if pending.count == entries?.count { return true }
-        defaults.set(data, forKey: backupKey)
-        return false
     }
 
     // 同步过程中也允许阅读。先应用服务器快照，再覆盖请求发出后发生的本机操作。

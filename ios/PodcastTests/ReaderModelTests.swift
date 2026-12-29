@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 @testable import Podcast
 
 final class ReaderModelTests: XCTestCase {
@@ -197,23 +198,52 @@ final class ReaderModelTests: XCTestCase {
     }
 
     @MainActor
-    func testDayLookupIncludesMidnightAndExcludesNextDayAcrossDST() async throws {
+    func testHomeShowsRolling24HoursAcrossMidnightAndDST() async throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))
-        let day = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 3, day: 10, hour: 10)))
-        let interval = try XCTUnwrap(calendar.dateInterval(of: .day, for: day))
-        XCTAssertEqual(interval.duration, 23 * 3600)
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2024, month: 3, day: 10, hour: 10)))
+        let start = now.addingTimeInterval(-86_400)
+        XCTAssertEqual(calendar.component(.hour, from: start), 9)
         var undated = article("received")
-        undated.received = day
-        let rows = [article("before", at: interval.start.addingTimeInterval(-1)),
-                    article("start", at: interval.start), undated,
-                    article("end", at: interval.end.addingTimeInterval(-1)), article("next", at: interval.end)]
+        undated.received = now.addingTimeInterval(-12 * 3600)
+        let rows = [article("before", at: start.addingTimeInterval(-1)),
+                    article("start", at: start), undated,
+                    article("now", at: now), article("future", at: now.addingTimeInterval(1))]
         let db = try cache([ReaderFeed(url: local, title: "日期", articles: rows)])
         let store = ReaderStore(files: db.files, defaults: db.defaults)
         await store.open()
         store.showLocal = true
-        XCTAssertEqual(store.articles(on: day, calendar: calendar).map(\.guid), ["end", "received", "start"])
-        XCTAssertTrue(store.articles(on: .distantPast, calendar: calendar).isEmpty)
+        XCTAssertEqual(store.recentArticles(endingAt: now).map(\.guid), ["now", "received", "start"])
+        XCTAssertEqual(store.recentArticles(endingAt: now.addingTimeInterval(1)).map(\.guid), ["future", "now", "received"])
+        XCTAssertTrue(store.recentArticles(endingAt: now.addingTimeInterval(86_402)).isEmpty)
+    }
+
+    @MainActor
+    func testFirstCachedPageIsReadableBeforeFullLoadAndOfflineRefresh() async throws {
+        let lastNight = Date().addingTimeInterval(-23 * 3600)
+        let rows = (1...8).map { article(String($0), at: lastNight) }
+        let first = ReaderFeed(url: local, title: "首批", articles: rows)
+        let otherURL = URL(string: "https://reader.invalid/other")!
+        let other = ReaderFeed(url: otherURL, title: "历史", articles: [article("old", source: otherURL)])
+        let db = try cache([first, other])
+        let path = db.directory.appendingPathComponent(other.fileID.uuidString + ".json")
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: path.path)
+        db.defaults.set(true, forKey: db.files.namespace + ".showLocal")
+        let store = ReaderStore(files: db.files, defaults: db.defaults) { _, _ in throw URLError(.notConnectedToInternet) }
+        var publishedEarly = false
+        let observer = store.$feeds.sink { feeds in
+            if !store.loaded && !feeds.isEmpty {
+                XCTAssertEqual(feeds, [first])
+                XCTAssertEqual(store.recentArticles().count, rows.count)
+                publishedEarly = true
+            }
+        }
+        await store.open()
+        observer.cancel()
+        XCTAssertTrue(publishedEarly)
+        XCTAssertNotNil(store.notice)
+        XCTAssertEqual(store.recentArticles().count, rows.count)
+        XCTAssertEqual(store.articles.count, rows.count + 1)
     }
 
     @MainActor
@@ -233,7 +263,13 @@ final class ReaderModelTests: XCTestCase {
         previous.isStarred = true
         let cached = ReaderFeed(url: remote, title: "旧刊名", articles: [article(guid(1), source: remote), legacy, previous],
                                 remoteID: "feed/7")
+        let earliest = Int(Date().timeIntervalSince1970) - 86_400
         let feeds = try await api.client.sync(cached: [cached])
+        let since = try XCTUnwrap(api.requests.compactMap { request in
+            URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
+                .first { $0.name == "ot" }?.value.flatMap(Int.init)
+        }.first)
+        XCTAssertTrue((earliest...(Int(Date().timeIntervalSince1970) - 86_400)).contains(since))
         let feed = try XCTUnwrap(feeds.first)
         XCTAssertEqual(feed.fileID, cached.fileID)
         XCTAssertEqual(feed.title, "海岸")

@@ -67,9 +67,9 @@ struct FreshRSS {
         async let starredIDs = ids("starred")
         // FreshRSS 的 ot 按抓取时间过滤，延后发布的旧条目需要从近期历史补齐。
         async let recentIDs = ids("reading-list", limit: 1500)
-        async let todayIDs = ids("reading-list", since: Calendar.current.startOfDay(for: Date()))
-        let (unread, starred, recent, today) = try await (unreadIDs, starredIDs, recentIDs, todayIDs)
-        let required = unread.union(starred).union(recent).union(today)
+        async let windowIDs = ids("reading-list", since: ReaderArticle.homeWindow().lowerBound)
+        let (unread, starred, recent, window) = try await (unreadIDs, starredIDs, recentIDs, windowIDs)
+        let required = unread.union(starred).union(recent).union(window)
         var missing = required
         // 仅为缺少正文或作者字段的旧缓存补取一次数据，保留已从服务端清理的文章。
         var legacy: [String: (feed: String, index: Int)] = [:]
