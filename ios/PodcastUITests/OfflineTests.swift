@@ -34,13 +34,15 @@ final class OfflineTests: XCTestCase {
     }
 
     private func server(catalog: Data, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil,
-                        history: Data? = nil, cover: Data? = nil) throws -> NWListener {
+                        history: Data? = nil, cover: Data? = nil,
+                        rangeRetry: XCTestExpectation? = nil) throws -> NWListener {
         let listener = try NWListener(using: .tcp)
         let ready = expectation(description: "HTTP server")
         listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
         // 所有连接共用同一串行队列，仅第一次请求音频时返回 503。
         let queue = DispatchQueue(label: "PodcastUITests.HTTP")
         var pendingFailure = unavailableOnce
+        var rangeRequests = 0
         let audio = wave(seconds: seconds)
         let remote = "dev-" + UUID().uuidString.prefix(8).lowercased() + ".json"
         let dashboard = Data("""
@@ -56,11 +58,20 @@ final class OfflineTests: XCTestCase {
                 let artwork = line.hasPrefix("GET /cover.png ")
                 let status: String
                 let body: Data
+                var rangeHeader = ""
                 if sound, let failure = pendingFailure {
                     pendingFailure = nil
                     failure.fulfill()
                     status = "503 Service Unavailable"
                     body = Data("Unavailable".utf8)
+                } else if sound, let rangeRetry {
+                    // 两次都返回能播放的音频，第一次的范围只覆盖文件的一部分。
+                    rangeRequests += 1
+                    if rangeRequests == 2 { rangeRetry.fulfill() }
+                    let total = rangeRequests == 1 ? audio.count * 2 : audio.count
+                    status = "206 Partial Content"
+                    rangeHeader = "Content-Range: bytes 0-\(audio.count - 1)/\(total)\r\n"
+                    body = audio
                 } else {
                     status = "200 OK"
                     if sound { body = audio }
@@ -75,7 +86,7 @@ final class OfflineTests: XCTestCase {
                     else { body = Data("[]".utf8) }
                 }
                 let mime = sound ? "audio/wav" : artwork ? "image/png" : "application/json"
-                let header = "HTTP/1.1 \(status)\r\nContent-Type: \(mime)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+                let header = "HTTP/1.1 \(status)\r\n\(rangeHeader)Content-Type: \(mime)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                 connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
             }
         }
@@ -86,7 +97,8 @@ final class OfflineTests: XCTestCase {
 
     #if targetEnvironment(simulator)
     @MainActor
-    private func launchSeries(downloads: Int = 0, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil) throws
+    private func launchSeries(downloads: Int = 0, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil,
+                              rangeRetry: XCTestExpectation? = nil) throws
         -> (app: XCUIApplication, rows: [XCUIElement]) {
         continueAfterFailure = false
         let feed = UUID().uuidString
@@ -96,7 +108,7 @@ final class OfflineTests: XCTestCase {
             {"g":"2","t":"第二集","d":\(seconds),"p":2000,"u":"sample.wav"},
             {"g":"3","t":"第三集","d":\(seconds),"p":1000,"u":"sample.wav"}]}]}
           """.utf8)
-        let listener = try server(catalog: catalog, seconds: seconds, unavailableOnce: unavailableOnce)
+        let listener = try server(catalog: catalog, seconds: seconds, unavailableOnce: unavailableOnce, rangeRetry: rangeRetry)
         addTeardownBlock { listener.cancel() }
         let app = XCUIApplication()
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
@@ -107,6 +119,7 @@ final class OfflineTests: XCTestCase {
         let rows = (1...3).map { app.buttons["episode.\(feed)/\($0)"] }
         XCTAssertTrue(rows[0].waitForExistence(timeout: 15))
         if let unavailableOnce { wait(for: [unavailableOnce], timeout: 10) }
+        if let rangeRetry { wait(for: [rangeRetry], timeout: 20) }
         let ready = NSPredicate(format: "label CONTAINS '已下载'")
         let expectations = rows.prefix(downloads).map { XCTNSPredicateExpectation(predicate: ready, object: $0) }
         if !expectations.isEmpty { wait(for: expectations, timeout: 30) }
@@ -857,6 +870,15 @@ final class OfflineTests: XCTestCase {
         XCTAssertFalse(rows[0].exists)
         app.tabBars.buttons["首页"].tap()
         XCTAssertFalse(undo.exists)
+    }
+
+    @MainActor
+    func testIncompleteRangeRetriesAndCompleteRangeDownloads() throws {
+        let retry = expectation(description: "不完整的 206 自动重试")
+        let (app, rows) = try launchSeries(downloads: 1, rangeRetry: retry)
+        XCTAssertTrue(rows[0].label.contains("已下载"))
+        rows[0].swipeRight()
+        app.buttons["移除"].tap()
     }
 
     @MainActor

@@ -103,6 +103,10 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
                 } else if item.ready {
                     item.error = nil
                     item.retryAt = nil
+                } else if item.error == "下载失败（HTTP 206）", item.retryAt == nil {
+                    // 旧版把后台续传当成永久失败，包括已滑出「最新 N 集」的任务。
+                    item.retryAt = Date()
+                    try? item.save()
                 } else if item.automatic == nil, let reason = item.error, Self.legacyInterruption(reason) {
                     item.automatic = true
                     item.retryAt = Date()
@@ -321,18 +325,38 @@ final class Downloads: NSObject, ObservableObject, @preconcurrency URLSessionDow
         if value - (progress.values[item.id] ?? -1) >= 0.01 { progress.values[item.id] = value }
     }
 
+    // 后台续传的 Content-Length 可能只计最后一段，临时文件则应包含整份音频。
+    private static func completeRange(_ header: String?, fileSize: Int64) -> Bool {
+        guard fileSize > 0, let header else { return false }
+        let fields = header.split(separator: " ", maxSplits: 1)
+        guard fields.count == 2, fields[0].lowercased() == "bytes" else { return false }
+        let parts = fields[1].split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2, Int64(parts[1]) == fileSize else { return false }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let start = Int64(bounds[0]), let end = Int64(bounds[1]) else { return false }
+        return start >= 0 && start <= end && end == fileSize - 1
+    }
+
     func urlSession(_ session: URLSession, downloadTask task: URLSessionDownloadTask,
                     didFinishDownloadingTo location: URL) {
         guard let item = match(task, active: true) else { return }
         let expected = task.countOfBytesExpectedToReceive
         let size = fileSize(location)
-        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
-        guard status == 200 else {
+        let response = task.response as? HTTPURLResponse
+        let status = response?.statusCode ?? 0
+        switch status {
+        case 200:
+            guard size > 0, expected <= 0 || size == expected else {
+                fail(item, "服务器未返回完整音频", transient: expected > size)
+                return
+            }
+        case 206:
+            guard Self.completeRange(response?.value(forHTTPHeaderField: "Content-Range"), fileSize: size) else {
+                fail(item, "服务器未返回完整音频", transient: true)
+                return
+            }
+        default:
             fail(item, "下载失败（HTTP \(status)）", transient: [408, 429].contains(status) || (500...599).contains(status))
-            return
-        }
-        guard size > 0, expected <= 0 || size == expected else {
-            fail(item, "服务器未返回完整音频", transient: expected > size)
             return
         }
         do {
