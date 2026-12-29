@@ -817,20 +817,20 @@ struct TimelineText<Metadata: View>: View {
     var titleColor: Color = .primary
     @ViewBuilder let metadata: () -> Metadata
     @Environment(\.dynamicTypeSize) private var typeSize
+    private let lineSpacing: CGFloat = 6
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: lineSpacing) {
             Text(title.displayText)
                 .font(.headline)
                 .foregroundStyle(titleColor)
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
-                .lineSpacing(3)
+                .lineSpacing(lineSpacing)
                 .padding(.top, typeSize.isAccessibilitySize ? 0 : -2)
-            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
             metadata()
         }
         .frame(maxWidth: .infinity, minHeight: typeSize.isAccessibilitySize ? nil : TimelineLayout.thumbnailSize,
-               alignment: .topLeading)
+               alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }
 }
