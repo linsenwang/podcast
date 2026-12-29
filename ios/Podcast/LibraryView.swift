@@ -220,42 +220,21 @@ private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content)
 }
 
 private struct LibraryTabs: View {
-    private enum Page: Hashable {
-        case reader, podcasts, library, files
-
-        var showsPlayer: Bool { self == .podcasts }
-    }
-
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
-    @State private var selection = Page.reader
     @State private var completing: Feed?
-    @State private var barTop: CGFloat?
 
     var body: some View {
-        GeometryReader { bounds in
-            let frame = bounds.frame(in: .global)
-            TabView(selection: $selection) {
-                navigation(.reader, bottom: frame.maxY) {
-                    ReaderHome()
-                }
+        TabView {
+            navigation { ReaderHome() }
                 .background { TabPreparation() }
                 .tabItem { Label("阅读", systemImage: "newspaper.fill") }
-                navigation(.podcasts, bottom: frame.maxY) {
-                    EpisodesView()
-                }.tabItem { Label("播客", systemImage: "antenna.radiowaves.left.and.right") }
-                navigation(.library, bottom: frame.maxY) {
-                    CollectionView()
-                }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }
-                navigation(.files, bottom: frame.maxY) {
-                    SMBFilesView()
-                }.tabItem { Label("文件", systemImage: "folder.fill") }
-            }
-            if selection.showsPlayer, let barTop {
-                // 播放栏固定在标签栏上方，键盘弹出时由键盘覆盖。
-                PlayerDock(presentation: presentation)
-                    .frame(width: frame.width, height: max(0, barTop - frame.minY), alignment: .bottom)
-            }
+            navigation(showsPlayer: true) { EpisodesView() }
+                .tabItem { Label("播客", systemImage: "antenna.radiowaves.left.and.right") }
+            navigation { CollectionView() }
+                .tabItem { Label("资料库", systemImage: "books.vertical.fill") }
+            navigation { SMBFilesView() }
+                .tabItem { Label("文件", systemImage: "folder.fill") }
         }
         .environment(\.pendingShowCompletion, $completing)
         .confirmationDialog("将「\(completing?.title.displayText ?? "")」的所有单集标为已完播？",
@@ -265,35 +244,25 @@ private struct LibraryTabs: View {
         }
     }
 
-    // 切页首帧可能尚未给标签栏留空间，保留上一次有效的上沿位置。
-    private func updateBarTop(_ top: CGFloat?) {
-        if let top, top != barTop { barTop = top }
-    }
-
-    @ViewBuilder private func navigation<Content: View>(_ page: Page, bottom: CGFloat, @ViewBuilder _ content: () -> Content) -> some View {
-        let hasPlayer = page.showsPlayer && library.current != nil
-        tabNavigation(content)
-            .environment(\.showsMiniPlayer, page.showsPlayer)
+    private func navigation<Content: View>(showsPlayer: Bool = false, @ViewBuilder _ content: () -> Content) -> some View {
+        let hasPlayer = showsPlayer && library.current != nil
+        return tabNavigation(content)
+            .environment(\.showsMiniPlayer, showsPlayer)
             .overlay(alignment: .bottom) {
-                // 同一层材质从播放栏渐变到标签栏下方，避免两块模糊在接缝处截断。
-                Color.clear
-                    .frame(height: hasPlayer ? MiniPlayer.height + MiniPlayer.bottomSpacing : 0)
-                    .background { BottomBarBackdrop(hasPlayer: hasPlayer) }
-                    .background {
-                        GeometryReader { proxy in
-                            let edge = proxy.frame(in: .global).maxY
-                            let top = edge < bottom ? edge : nil
-                            Color.clear
-                                .onAppear { updateBarTop(top) }
-                                .onChange(of: top, perform: updateBarTop)
-                        }
+                // 播放栏和渐变背景随播客页一起转场，切换标签时由系统统一淡入淡出。
+                ZStack(alignment: .bottom) {
+                    Color.clear
+                        .frame(height: hasPlayer ? MiniPlayer.height + MiniPlayer.bottomSpacing : 0)
+                        .background { BottomBarBackdrop(hasPlayer: hasPlayer) }
+                        .allowsHitTesting(false)
+                    if showsPlayer {
+                        PlayerDock(presentation: presentation)
                     }
-                    .frame(maxHeight: .infinity, alignment: .bottom)
-                    .ignoresSafeArea(.keyboard, edges: .bottom)
-                    .allowsHitTesting(false)
+                }
+                .frame(maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea(.keyboard, edges: .bottom)
             }
             .onDisappear { library.dismissUndo() }
-            .tag(page)
     }
 }
 
@@ -707,6 +676,7 @@ struct Placeholder: View {
 
 enum TimelineLayout {
     static let thumbnailSize: CGFloat = 68
+    static let textSpacing: CGFloat = 12
     static let margin: CGFloat = 20
 
     static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin)
@@ -719,15 +689,19 @@ struct TimelineText<Metadata: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title.displayText)
                 .font(.headline)
                 .foregroundStyle(titleColor)
                 .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                .lineSpacing(3)
+                .padding(.top, typeSize.isAccessibilitySize ? 0 : -2)
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
             metadata()
         }
         .frame(maxWidth: .infinity, minHeight: typeSize.isAccessibilitySize ? nil : TimelineLayout.thumbnailSize,
-               alignment: .leading)
+               alignment: .topLeading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -1156,7 +1130,7 @@ private struct EpisodeRow: View {
                                  favoritesOnly: favoritesOnly)
                 }
             } label: {
-                HStack(alignment: .top, spacing: 8) {
+                HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
                     TimelineCover(dot: unplayed ? "未收听" : nil, pinned: library.pinned(episode),
                                   favorite: library.favorite(episode)) {
                         Cover(episode: episode, radius: 5)

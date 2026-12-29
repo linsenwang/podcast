@@ -663,7 +663,7 @@ struct ReaderResults: View {
     private func articleRow(_ article: ReaderArticle, feed: ReaderFeed?) -> some View {
         let source = feed?.title ?? article.feedURL.host ?? ""
         return Button { selected = article } label: {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
                 TimelineCover(dot: article.isRead ? nil : "未读", starred: article.isStarred) {
                     ReaderThumbnail(article: article, source: source, iconURL: feed?.iconURL)
                 }
