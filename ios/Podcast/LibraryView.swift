@@ -56,26 +56,20 @@ extension View {
         }
     }
 
-    @ViewBuilder func alignSeparatorToContent(insets: EdgeInsets? = nil, hideBottom: Bool = false) -> some View {
-        if #available(iOS 16, *) {
-            alignmentGuide(.listRowSeparatorLeading) { _ in
-                insets == nil ? 0 : TimelineLayout.margin
-            }
-                .alignmentGuide(.listRowSeparatorTrailing) { size in
-                    insets == nil ? size[.listRowSeparatorTrailing] : size.width
-                }
-                .listRowSeparator(hideBottom ? .hidden : .automatic, edges: .bottom)
-        } else if let insets {
-            listRowSeparator(.hidden)
-                .listRowBackground(Group {
-                    if !hideBottom {
-                        Divider().padding(.horizontal, insets.trailing)
-                            .frame(maxHeight: .infinity, alignment: .bottom)
-                    }
-                })
-        } else {
-            self
+    @ViewBuilder func alignSeparatorToContent() -> some View {
+        if #available(iOS 16, *) { alignedSeparator(insets: nil, hideBottom: false) }
+        else { self }
+    }
+
+    @available(iOS 16, *)
+    fileprivate func alignedSeparator(insets: EdgeInsets?, hideBottom: Bool) -> some View {
+        alignmentGuide(.listRowSeparatorLeading) { _ in
+            insets == nil ? 0 : TimelineLayout.margin
         }
+        .alignmentGuide(.listRowSeparatorTrailing) { size in
+            insets == nil ? size[.listRowSeparatorTrailing] : size.width
+        }
+        .listRowSeparator(hideBottom ? .hidden : .automatic, edges: .bottom)
     }
 
     func reservingMiniPlayer() -> some View { modifier(MiniPlayerInset()) }
@@ -230,11 +224,9 @@ private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content)
 
 private struct LibraryTabs: View {
     private enum Tab { case reader, podcasts, library, files }
-    @Environment(\.scenePhase) private var phase
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
     @State private var selected = Tab.reader
-    @StateObject private var files = SMBAccess()
     @State private var completing: Feed?
 
     var body: some View {
@@ -249,13 +241,12 @@ private struct LibraryTabs: View {
             navigation { CollectionView() }
                 .tabItem { Label("资料库", systemImage: "books.vertical.fill") }
                 .tag(Tab.library)
-            filesTab
+            navigation { SMBFilesView() }
+                .modifier(FileTabLock(selection: $selected))
                 .tabItem { Label("文件", systemImage: "folder.fill") }
                 .tag(Tab.files)
         }
-        .onChange(of: selected) { files.update(selected: $0 == .files, phase: phase) }
-        .onChange(of: phase) { files.update(selected: selected == .files, phase: $0) }
-        .modifier(SMBPrivacyCover(enabled: selected == .files))
+        .modifier(FileTabAccess(selection: $selected))
         .environment(\.pendingShowCompletion, $completing)
         .confirmationDialog("将「\(completing?.title.displayText ?? "")」的所有单集标为已完播？",
                             isPresented: Binding(get: { completing != nil }, set: { if !$0 { completing = nil } }),
@@ -264,12 +255,34 @@ private struct LibraryTabs: View {
         }
     }
 
+    // 在标签栏外持续监听离开和后台事件。仅文件保护层读取选中值，避免切页时重建所有列表。
+    private struct FileTabAccess: ViewModifier {
+        @Binding var selection: Tab
+        @Environment(\.scenePhase) private var phase
+        @StateObject private var files = SMBAccess()
+
+        func body(content: Content) -> some View {
+            let active = selection == .files
+            content
+                .environmentObject(files)
+                .onChange(of: active) { files.update(selected: $0, phase: phase) }
+                .onChange(of: phase) { files.update(selected: active, phase: $0) }
+                .modifier(SMBPrivacyCover(enabled: active))
+        }
+    }
+
     // 锁定时移除整个导航栈，防止再次进入时直接恢复子目录或全屏预览。
-    @ViewBuilder private var filesTab: some View {
-        if selected == .files, phase != .background, files.state == .unlocked {
-            navigation { SMBFilesView() }
-        } else {
-            SMBLockView(access: files)
+    private struct FileTabLock: ViewModifier {
+        @Binding var selection: Tab
+        @Environment(\.scenePhase) private var phase
+        @EnvironmentObject private var files: SMBAccess
+
+        func body(content: Content) -> some View {
+            if selection == .files, phase != .background, files.state == .unlocked {
+                content
+            } else {
+                SMBLockView(access: files)
+            }
         }
     }
 
@@ -664,17 +677,36 @@ struct ListRows<Item: Identifiable, Row: View>: View {
     @ViewBuilder let row: (Item) -> Row
 
     var body: some View {
-        ForEach(items) { item in
-            VStack(spacing: 0) { row(item) }
-                .background {
-                    if let target, item.id == items.first?.id {
-                        ScrollIndicatorProbe(target: target).allowsHitTesting(false)
-                    }
-                }
-                .listRowInsets(insets)
-                .firstListRow(item.id == items.first?.id)
-                .alignSeparatorToContent(insets: insets, hideBottom: hideLastSeparator && item.id == items.last?.id)
+        // 系统版本和分隔线样式要在 ForEach 外判断。行内分支会让 List 为统计行数遍历构建每一行。
+        if #available(iOS 16, *) {
+            ForEach(items) { item in
+                content(item).alignedSeparator(insets: insets, hideBottom: hideLastSeparator && item.id == items.last?.id)
+            }
+        } else if let insets {
+            ForEach(items) { item in
+                content(item).listRowSeparator(.hidden)
+                    .listRowBackground(Group {
+                        if !hideLastSeparator || item.id != items.last?.id {
+                            Divider().padding(.horizontal, insets.trailing)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+                    })
+            }
+        } else {
+            ForEach(items, content: content)
         }
+    }
+
+    private func content(_ item: Item) -> some View {
+        let first = item.id == items.first?.id
+        return VStack(spacing: 0) { row(item) }
+            .background {
+                if let target, first {
+                    ScrollIndicatorProbe(target: target).allowsHitTesting(false)
+                }
+            }
+            .listRowInsets(insets)
+            .firstListRow(first)
     }
 }
 

@@ -433,6 +433,10 @@ final class ReaderStore: ObservableObject {
 
     // 按实际经过的 24 小时筛选，不受午夜、时区和夏令时切换影响。
     func recentArticles(endingAt now: Date = Date()) -> [ReaderArticle] {
+        Array(articles[recentArticleRange(endingAt: now)])
+    }
+
+    func recentArticleRange(endingAt now: Date) -> Range<Int> {
         let window = ReaderArticle.homeWindow(endingAt: now)
         func firstIndex(where matches: (Date) -> Bool) -> Int {
             var low = 0, high = articles.count
@@ -445,7 +449,7 @@ final class ReaderStore: ObservableObject {
         }
         let start = firstIndex { $0 <= window.upperBound }
         let end = firstIndex { $0 < window.lowerBound }
-        return Array(articles[start..<end])
+        return start..<end
     }
 
     private func rebuild() {

@@ -24,13 +24,21 @@ struct ReaderHome: View {
                 }
             }
             .onChange(of: hasUnread) { if !$0 { onlyUnread = true } }
-            .onAppear { now = Date() }
+            .onAppear { updateWindow(Date()) }
             .onChange(of: store.contentRevision) { _ in now = Date() }
-            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { now = $0 }
+            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect(), perform: updateWindow)
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 now = Date()
             }
             .onChange(of: phase) { if $0 == .active { now = Date() } }
+    }
+
+    // 切回阅读页时，仅在文章进出 24 小时窗口或跨日时刷新列表。
+    private func updateWindow(_ date: Date) {
+        if !Calendar.current.isDate(now, inSameDayAs: date) ||
+            store.recentArticleRange(endingAt: now) != store.recentArticleRange(endingAt: date) {
+            now = date
+        }
     }
 }
 
@@ -64,10 +72,15 @@ struct ReaderLibrary: View {
     @AppStorage("reader.unreadCount") private var counts = UnreadCountDisplay.count
 
     var body: some View {
-        let unread = store.articles.lazy.filter { !$0.isRead }
+        // 列表可能多次测量入口行，两个未读数只在行外统计一次。
+        let unread = store.articles.reduce(into: (all: 0, starred: 0)) { counts, article in
+            guard !article.isRead else { return }
+            counts.all += 1
+            if article.isStarred { counts.starred += 1 }
+        }
         Section {
             ForEach([ReaderScope.all, .starred], id: \.self) { scope in
-                let count = scope == .starred ? unread.filter(scope.includes).count : unread.count
+                let count = scope == .starred ? unread.starred : unread.all
                 NavigationLink {
                     ReaderTimeline(store: store, title: scope.title, scope: scope)
                 } label: {
@@ -509,13 +522,6 @@ private enum ReaderScope: String, CaseIterable {
         case .all: return "tray.full"
         }
     }
-
-    var includes: (ReaderArticle) -> Bool {
-        switch self {
-        case .starred: return { $0.isStarred }
-        case .all: return { _ in true }
-        }
-    }
 }
 
 // 正文检索在后台扫描不可变快照。只保留命中的位置，已读和星标取自最新列表。
@@ -890,7 +896,8 @@ private struct ReaderThumbnail: View {
         let cover = article.thumbnail.map { ReaderImage(url: $0, articleID: article.id) }
         let site = iconURL ?? ReaderSource.siteIcon(nil, homepage: article.link?.absoluteString)
         let icon = site.map { ReaderImage(url: $0) }
-        ZStack {
+        // 用列表分配的正方形裁切，避免 scaledToFill 的长边撑大裁切区域、盖住标题或相邻行。
+        Color.clear.overlay {
             if let cover, let image = current(cover) {
                 Image(uiImage: image).resizable().scaledToFill()
             } else if let icon, let image = current(icon) {
@@ -899,12 +906,13 @@ private struct ReaderThumbnail: View {
             } else {
                 SourceArtwork(title: source.displayText, seed: source)
             }
+        }
+        .overlay {
             if article.hasVideo == true {
                 Image(systemName: "play.circle.fill").font(.title)
                     .foregroundColor(.white).shadow(radius: 3)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: TimelineLayout.thumbnailRadius, style: .continuous))
         .accessibilityHidden(true)
         .onDisappear { loaded = nil }
