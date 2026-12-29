@@ -89,7 +89,7 @@ extension Color {
 }
 
 func length(_ duration: Double) -> String {
-    let seconds = max(1, Int(duration))
+    let seconds = max(1, Int(exactly: duration.rounded(.towardZero)) ?? 0)
     if seconds < 60 { return "\(seconds) 秒" }
     if seconds < 3600 { return "\(seconds / 60) 分钟" }
     let rest = seconds / 60 % 60
@@ -213,7 +213,7 @@ struct LibraryView: View {
     }
 }
 
-@ViewBuilder
+@MainActor @ViewBuilder
 private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
     if #available(iOS 16, *) { NavigationStack { content() } }
     else { NavigationView { content() }.navigationViewStyle(.stack) }
@@ -419,13 +419,7 @@ private struct CollectionView: View {
         Group {
             let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { collection }
-            else {
-                let shows = library.feeds.filter { $0.title.localizedCaseInsensitiveContains(text) }
-                let matches = library.ordered.filter { $0.title.localizedCaseInsensitiveContains(text) }
-                ReaderResults(store: reader, articles: reader.articles.matching(text), search: text,
-                              sources: reader.feeds.filter { $0.title.localizedCaseInsensitiveContains(text) },
-                              podcasts: PodcastSearchSections(text: text, shows: shows, matches: matches))
-            }
+            else { LibrarySearchResults(text: text) }
         }
         .reservingMiniPlayer()
         .background { ManagementLink(active: $management) }
@@ -642,9 +636,38 @@ private struct LatestView: View {
     }
 }
 
+private struct LibrarySearchResults: View {
+    @EnvironmentObject private var library: Library
+    @EnvironmentObject private var reader: ReaderStore
+    let text: String
+    @State private var result: (query: EpisodeSearch, episodes: [Episode])?
+
+    var body: some View {
+        let query = EpisodeSearch(text: text, revision: library.orderRevision)
+        let episodes = library.ordered
+        let searching = result?.query != query
+        let shows = library.feeds.filter { $0.title.localizedCaseInsensitiveContains(text) }
+        let podcasts = PodcastSearchSections(text: text, shows: shows, searching: searching,
+                                             matches: searching ? [] : result?.episodes ?? [])
+        ReaderResults(store: reader, articles: reader.articles, search: text,
+                      sources: reader.feeds.filter { $0.title.localizedCaseInsensitiveContains(text) },
+                      podcasts: podcasts)
+            .task(id: query) {
+                guard searching else { return }
+                do {
+                    try await Task.sleep(nanoseconds: 120_000_000)
+                    let matches = try await query.matches(in: episodes)
+                    try Task.checkCancellation()
+                    result = (query, matches)
+                } catch { return }
+            }
+    }
+}
+
 struct PodcastSearchSections: View {
     let text: String
     let shows: [Feed]
+    let searching: Bool
     let matches: [Episode]
     var isEmpty: Bool { shows.isEmpty && matches.isEmpty }
 

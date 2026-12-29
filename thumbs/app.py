@@ -24,12 +24,16 @@ import logging
 import os
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from contextlib import suppress
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 # 监听地址和缓存目录都可以用环境变量覆盖，默认值对应 docker-compose.yml 里的挂载。
 LISTEN = os.environ.get('LISTEN', '127.0.0.1:8101')
@@ -37,9 +41,11 @@ CACHE_DIR = os.environ.get('CACHE_DIR', '/app/cache')
 
 MAX_EDGE = 600          # 兼顾高分屏和播放页封面清晰度
 JPEG_QUALITY = 88
+MAX_CACHED_BYTES = MAX_EDGE * MAX_EDGE * 4  # 长边有限且不带原图元数据，远小于原图上限
 FETCH_TIMEOUT = 10      # 上游超时，超了就发占位图 —— 客户端不能被上游挂住
 FETCH_SLOTS = 4         # 同时在跑的上游抓取数上限，免得一屏封面同时打上游
 MAX_FETCH_BYTES = 12 * 1024 * 1024   # 上游异常大图直接放弃，别把内存吃满
+MAX_SOURCE_PIXELS = 32 * 1024 * 1024  # 压缩后很小的图片也可能解码出数百 MB
 
 # SSRF 白名单：只放行这几家图床。用"域名后缀"而不是完整主机名，
 # 因为同一家图床的 CNAME 会变（i0/i1/i2.hdslb.com、i.ytimg.com / img.youtube.com 等）。
@@ -68,6 +74,8 @@ PLACEHOLDER = _make_placeholder()
 
 # 抓取闸门：抓住上游之前先拿它，保证同时在飞的上游请求不超过 FETCH_SLOTS 个。
 FETCH_SEM = threading.Semaphore(FETCH_SLOTS)
+_pending = {}
+_pending_lock = threading.Lock()
 
 
 def parse_target(raw):
@@ -102,20 +110,51 @@ def fetch_upstream(url):
     NO_PROXY 也是 urllib 自动处理的，回环地址不会绕代理。
     """
     req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'image/*'})
+    deadline = time.monotonic() + 2 * FETCH_TIMEOUT
     with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT) as resp:
-        # 多读 1 字节用来判断是否超限，避免无上限地把响应读进内存
-        data = resp.read(MAX_FETCH_BYTES + 1)
+        # 不发送 Range。部分响应即使凑巧能解码，也不能缓存一年。
+        if resp.status != 200 or 'Content-Range' in resp.headers:
+            raise ValueError('未收到完整的封面响应（HTTP %s）' % resp.status)
+        # 已知文件超限时无需读正文。分块传输或没有声明长度时仍需限制实际读取量。
+        length = resp.headers.get('Content-Length')
+        if length is not None and not length.strip().isdecimal():
+            raise ValueError('封面响应长度无效')
+        expected = int(length) if length is not None else None
+        if expected is not None and expected > MAX_FETCH_BYTES:
+            raise ValueError('上游图片超过 %d 字节' % MAX_FETCH_BYTES)
+        # 间歇发送少量数据不会触发套接字超时。分块检查总耗时，避免长期占用抓取名额。
+        buf = io.BytesIO()
+        while buf.tell() <= MAX_FETCH_BYTES:
+            if time.monotonic() > deadline:
+                raise TimeoutError('封面响应耗时过长')
+            chunk = resp.read1(min(256 * 1024, MAX_FETCH_BYTES + 1 - buf.tell()))
+            if not chunk:
+                break
+            buf.write(chunk)
+        data = buf.getvalue()
     if len(data) > MAX_FETCH_BYTES:
         raise ValueError('上游图片超过 %d 字节' % MAX_FETCH_BYTES)
+    if expected is not None and len(data) != expected:
+        raise ValueError('上游图片长度与声明不符')
     return data
 
 
 def make_thumb(data):
     """缩放并编码成 JPEG。thumbnail() 只管缩小不放大，所以小图会原样保留。"""
     with Image.open(io.BytesIO(data)) as im:
-        # 上游有 P 模式 / 带 alpha 的 png，JPEG 存不了，统一转 RGB
-        im = im.convert('RGB')
+        if min(im.size) <= 1:
+            raise ValueError('上游仅返回单像素占位图')
+        if im.width * im.height > MAX_SOURCE_PIXELS:
+            raise ValueError('上游图片像素过多')
+        # 常见的 RGB JPEG 保持延迟解码，让 thumbnail 利用 JPEG 解码器直接降采样。
+        # 其它模式仍先转 RGB，避免调色板被最近邻缩放、透明像素缩放后变黑。
+        if im.mode != 'RGB':
+            im = im.convert('RGB')
         im.thumbnail((MAX_EDGE, MAX_EDGE), Image.LANCZOS)
+        if min(im.size) <= 1:
+            raise ValueError('封面比例异常')
+        if im.getexif().get(274, 1) != 1:  # 写入 JPEG 时会丢弃原始 EXIF 方向
+            im = ImageOps.exif_transpose(im)
         out = io.BytesIO()
         im.save(out, 'JPEG', quality=JPEG_QUALITY, optimize=True)
     return out.getvalue()
@@ -128,14 +167,84 @@ def store(path, blob):
     """
     tmp = '%s.%d.tmp' % (path, threading.get_ident())
     try:
+        # 挂载暂时不可写时仍能启动并提供缩略图，恢复后下次写入再建目录。
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         with open(tmp, 'wb') as f:
             f.write(blob)
         os.replace(tmp, path)
     except OSError as exc:
         # 缓存写不进去不属于致命错误，图已经算出来了，先给客户端
         LOG.warning('缓存写入失败 %s: %s', path, exc)
-        if os.path.exists(tmp):
+        with suppress(OSError):
             os.remove(tmp)
+
+
+def _valid_cached_thumb(blob):
+    if not blob.startswith(b'\xff\xd8') or not blob.endswith(b'\xff\xd9'):
+        return False
+    try:
+        # 旧版可能已缓存了上游返回的 1×1 占位图。只解析 JPEG 头，不解码像素。
+        with Image.open(io.BytesIO(blob), formats=('JPEG',)) as im:
+            return min(im.size) > 1 and max(im.size) <= MAX_EDGE
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return False
+
+
+def _load_thumb(url, path):
+    try:
+        with open(path, 'rb') as f:
+            # 不把误放到缓存目录中的原图或损坏的大文件读入内存。
+            blob = f.read() if os.fstat(f.fileno()).st_size <= MAX_CACHED_BYTES else b''
+        # 缓存由本服务生成。空文件或截断的 JPEG 不能再以 immutable 发给客户端。
+        if _valid_cached_thumb(blob):
+            LOG.info('HIT  %d bytes  %s', len(blob), url)
+            return blob
+        LOG.warning('缓存无效，重新抓取 %s', path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        LOG.warning('缓存读取失败 %s: %s', path, exc)
+
+    if not FETCH_SEM.acquire(timeout=FETCH_TIMEOUT):
+        LOG.warning('抓取队列已满，跳过 %s', url)
+        return None
+    try:
+        raw = fetch_upstream(url)
+        blob = make_thumb(raw)
+        store(path, blob)
+        LOG.info('MISS %d -> %d bytes  %s', len(raw), len(blob), url)
+        return blob
+    except (OSError, HTTPException, ValueError, Image.DecompressionBombError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        LOG.warning('上游抓取失败 %s: %s', url, exc)
+        return None
+    finally:
+        FETCH_SEM.release()
+
+
+def get_thumb(url):
+    """同图请求共用一次读取、抓取和解码。等待者不占抓取名额，失败后新请求可重试。"""
+    path = cache_path(url)
+    with _pending_lock:
+        task = _pending.get(path)
+        owner = task is None
+        if owner:
+            task = _pending[path] = Future()
+    if not owner:
+        try:
+            return task.result(timeout=2 * FETCH_TIMEOUT)
+        except FutureTimeoutError:
+            return None
+
+    blob = None
+    try:
+        blob = _load_thumb(url, path)
+        return blob
+    finally:
+        task.set_result(blob)
+        with _pending_lock:
+            del _pending[path]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -172,33 +281,11 @@ class Handler(BaseHTTPRequestHandler):
             LOG.warning('403 主机不在白名单: %s', urllib.parse.urlsplit(raw).hostname)
             return self._send(403, b'forbidden host\n', 'text/plain; charset=utf-8', 'no-store')
 
-        cp = cache_path(url)
-        try:
-            with open(cp, 'rb') as f:
-                blob = f.read()
-            LOG.info('HIT  %d bytes  %s', len(blob), url)
-            return self._send(200, blob, 'image/jpeg', CACHE_CONTROL_HIT)
-        except FileNotFoundError:
-            pass
-
-        # 排队等闸门也有上限：等不到就直接给占位图，别让客户端压在队里干等。
-        if not FETCH_SEM.acquire(timeout=FETCH_TIMEOUT):
-            LOG.warning('抓取队列已满，跳过 %s', url)
+        # 写慢客户端前已经释放抓取名额。临时失败的占位图不能缓存一年。
+        blob = get_thumb(url)
+        if blob is None:
             return self._send(200, PLACEHOLDER, 'image/jpeg', 'no-store')
-        try:
-            try:
-                raw_bytes = fetch_upstream(url)
-                blob = make_thumb(raw_bytes)
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                # 上游挂了/超时/不是图片（Pillow 解不开时抛的 UnidentifiedImageError 也是 OSError）。
-                # 给占位图并且 no-store —— 失败是暂时的，不能被客户端当 immutable 缓存一年。
-                LOG.warning('上游抓取失败 %s: %s', url, exc)
-                return self._send(200, PLACEHOLDER, 'image/jpeg', 'no-store')
-            store(cp, blob)
-            LOG.info('MISS %d -> %d bytes  %s', len(raw_bytes), len(blob), url)
-            return self._send(200, blob, 'image/jpeg', CACHE_CONTROL_HIT)
-        finally:
-            FETCH_SEM.release()
+        return self._send(200, blob, 'image/jpeg', CACHE_CONTROL_HIT)
 
     def _send(self, status, body, ctype, cache_control):
         if self._sent:
@@ -222,7 +309,6 @@ def main():
         level=logging.INFO,
         format='%(asctime)s %(levelname)s %(message)s',
     )
-    os.makedirs(CACHE_DIR, exist_ok=True)
     host, _, port = LISTEN.rpartition(':')
     srv = ThreadingHTTPServer((host, int(port)), Handler)
     srv.daemon_threads = True

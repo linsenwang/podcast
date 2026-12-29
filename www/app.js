@@ -1,7 +1,7 @@
 /* 极简播客客户端
  * 数据源：/api/feeds.json（服务端把 40+ 个 RSS 解析成精简条目包）
- * 缓存：订阅列表存 localStorage，单集存 IndexedDB
- * 进度：localStorage + 跨设备同步（每台设备一个文件，按条目时间戳合并）
+ * 缓存：订阅列表与单集一起存入 IndexedDB，兼容原来的 localStorage 索引
+ * 进度：localStorage + 跨设备同步（每台设备一个文件，按条目逻辑版本合并）
  * 完播 = 播到 98% 以上或手动标记
  */
 'use strict';
@@ -12,6 +12,7 @@ const SYNC_BASE = new URL('sync/', document.baseURI).href;  // nginx WebDAV 目�
 const THUMB_BASE = new URL('thumb', document.baseURI).href;  // 服务端缩略图接口
 const COVER_FALLBACK = new URL('icons/icon-192.png', document.baseURI).href; // 没封面时的占位图（PWA 图标）
 const REFRESH_TIMEOUT_MS = 45000;   // 整包最多等这么久；服务端回源慢也不能一直挂着
+const CACHE_TIMEOUT_MS = 3000;      // IndexedDB 打开或事务阻塞时仍要能从网络打开订阅
 const SYNC_TIMEOUT_MS = 15000;     // 单个同步请求的上限；网络差时 5 秒容易把设备文件截断
 const SYNC_BOOT_WAIT_MS = 1500;    // 启动时最多等同步这么久，剩下的转到后台
 const PAGE_SIZE = 60;              // 列表分批渲染，避免一次塞几千个节点
@@ -26,8 +27,9 @@ const PUSH_EVERY = 20 * 1000;       // 播放中最多这么久推进一次云�
 const PULL_EVERY = 60 * 1000;       // 回到前台时，距上次拉取超过这么久才再拉
 // 真机诊断用：每次改播放逻辑都改一下这个标记，才能从同步文件里确认手机上
 // 跑的到底是哪一版（iOS 的 PWA 可能几天都不重新加载页面）。
-const BUILD = '2026-12-07.6-zero-rate';
+const BUILD = '2026-12-29.5-sync';
 const LS_INDEX = 'podcast.index';
+const LS_FEED_REQUEST = 'podcast.feedRequestAt';
 const LS_SETTINGS = 'podcast.settings';
 const LS_PROGRESS = 'podcast.progress';
 const LS_PINS = 'podcast.pins';     // 置顶状态（按单集记版本），和进度一起跨设备合并
@@ -36,7 +38,8 @@ const LS_DEVICE = 'podcast.device';
 const LS_SETTINGS_AT = 'podcast.settingsAt';
 const LS_SETTINGS_V = 'podcast.settingsV';
 const LS_LAMPORT = 'podcast.lamport';
-const LS_SYNC_SEEN = 'podcast.syncSeenV2'; // 已同步到的设备文件 mtime，下次只拉更新的
+const LS_SYNC_SEEN = 'podcast.syncSeenV3'; // 每台设备上次成功合并的文件时间和大小
+const LS_SYNC_PENDING = 'podcast.syncPending'; // 退出前没来得及上传，重启后接着传
 const LS_DIAG = 'podcast.diag';     // 最近一段播放事件，跟同步一起上传，供真机排查
 
 const nativePlayback = window.webkit?.messageHandlers?.podcastPlayback || null;
@@ -46,34 +49,106 @@ const sentinel = $('sentinel');
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /* ================= 本地存储 ================= */
+// 同源标签页共用一个设备文件。只在落盘、上传或回前台时比较原始串，
+// 内容没变就不重复解析整份进度，也不在每次 timeupdate 中扫描历史。
+const sharedValues = new Map([[LS_PROGRESS, null], [LS_PINS, null], [LS_SETTINGS, null]]);
 function readLS(key, def) {
   try {
     const v = localStorage.getItem(key);
+    if (sharedValues.has(key)) sharedValues.set(key, v);
     return v == null ? def : JSON.parse(v);
   } catch (_) { return def; }
 }
+let canSaveSyncStamps = true;
+let syncSeen = readLS(LS_SYNC_SEEN, {});
+if (!isObject(syncSeen)) syncSeen = {};
+function forgetSyncStamps() {
+  syncSeen = {};
+  try { localStorage.removeItem(LS_SYNC_SEEN); } catch (_) {}
+}
 function writeLS(key, val) {
-  try { localStorage.setItem(key, JSON.stringify(val)); } catch (_) {}
+  try {
+    const raw = JSON.stringify(val);
+    localStorage.setItem(key, raw);
+    if (sharedValues.has(key)) sharedValues.set(key, raw);
+    return true;
+  } catch (_) {
+    if ([LS_PROGRESS, LS_PINS, LS_SETTINGS, LS_SETTINGS_V, LS_SETTINGS_AT].includes(key)) {
+      // 例如配额用满，合并结果只留在内存。重开时需要重新核对服务器上的备份。
+      canSaveSyncStamps = false;
+      forgetSyncStamps();
+    }
+    return false;
+  }
 }
 
+// 和 iOS 同步协议及本页的倍速编辑器保持一致。错误倍速可能让 WebKit 直接抛异常。
+function validSpeed(v) { return Number.isFinite(v) && v >= 0.5 && v <= 4; }
+function validSpeeds(list) {
+  return Array.isArray(list) && list.length > 0 && list.length <= 12 && list.every(validSpeed);
+}
+function isObject(v) { return v !== null && typeof v === 'object' && !Array.isArray(v); }
+function validVersion(v) { return Number.isSafeInteger(v) && v >= 0 && v < Number.MAX_SAFE_INTEGER; }
+function validTime(t) { return Number.isFinite(t) && t >= 0 && t <= Number.MAX_SAFE_INTEGER; }
+// 旧客户端可以缺少预设。已有的本机预设损坏时，不能让修复用的默认值沿用旧版本。
+function validLocalSettings(value, version, at) {
+  return validSpeed(value?.speed) && validVersion(version) && validTime(at)
+    && (value.speeds == null || validSpeeds(value.speeds))
+    && (value.speedsRev == null || (validVersion(value.speedsRev) && value.speedsRev > 0));
+}
+function validRecord(item, pin) {
+  if (!isObject(item) || (item.v != null && !validVersion(item.v))
+      || (item.dv != null && typeof item.dv !== 'string')) return false;
+  if (item.f != null && item.f !== 0 && item.f !== 1) return false;
+  if (item.on != null && item.on !== 0 && item.on !== 1) return false;
+  if (pin ? item.on == null : item.p == null && item.f == null) return false;
+  return (item.p == null || validTime(item.p)) && (item.d == null || validTime(item.d))
+    && (item.c == null || validTime(item.c)) && (item.u == null || validTime(item.u));
+}
+function readRecords(key, pin) {
+  const data = readLS(key, null);
+  const records = Object.create(null);
+  let intact = isObject(data);
+  if (intact) {
+    for (const id in data) {
+      if (validRecord(data[id], pin)) records[id] = data[id];
+      else intact = false;
+    }
+  }
+  if (!intact) {
+    // 本地数据丢失或损坏后，不能再凭旧文件标记跳过云端备份。
+    forgetSyncStamps();
+    writeLS(key, records);
+  }
+  return records;
+}
+
+const savedSettings = readLS(LS_SETTINGS, null);
 let settings = Object.assign(
   { hideFinished: true, sortDesc: true, feed: '', speed: DEFAULT_SPEED, speeds: null, speedsRev: 1, theme: 'auto', doneView: false, pinned: [], pinnedCollapsed: false },
-  readLS(LS_SETTINGS, {})
+  isObject(savedSettings) ? savedSettings : {}
 );
 // 兜住历史数据 / 手改坏的值
-if (!Array.isArray(settings.speeds) || !settings.speeds.length) settings.speeds = DEFAULT_SPEEDS.slice();
-settings.speedsRev = Number(settings.speedsRev) || 1;
+if (!validSpeeds(settings.speeds)) settings.speeds = DEFAULT_SPEEDS.slice();
+if (!validVersion(settings.speedsRev) || !settings.speedsRev) settings.speedsRev = 1;
 if (THEMES.indexOf(settings.theme) < 0) settings.theme = 'auto';
-if (!(settings.speed > 0)) settings.speed = DEFAULT_SPEED;
+if (!validSpeed(settings.speed)) settings.speed = DEFAULT_SPEED;
 settings.pinned = Array.isArray(settings.pinned)
   ? settings.pinned.filter((id) => typeof id === 'string' && id.indexOf('/') > 0)
   : [];
 settings.pinnedCollapsed = !!settings.pinnedCollapsed;   // 置顶栏是否收起，只存本机
 
-let progress = readLS(LS_PROGRESS, {}) || {};
+const progress = readRecords(LS_PROGRESS, false);
 // 倍速预设的版本/时间：优先用逻辑版本（和进度用同一个时钟），时间只作老数据的兜底
-let settingsAt = Number(readLS(LS_SETTINGS_AT, 0)) || 0;
-let settingsV = Number(readLS(LS_SETTINGS_V, 0)) || 0;
+let settingsAt = settings.settingsAt ?? readLS(LS_SETTINGS_AT, 0);
+let settingsV = settings.settingsV ?? readLS(LS_SETTINGS_V, 0);
+if (!validLocalSettings(savedSettings, settingsV, settingsAt)) {
+  // 先接收已有设备的倍速，避免给默认值生成比备份更高的版本。
+  settingsAt = settingsV = 0;
+  settings.speedsRev = SPEEDS_REV;
+  forgetSyncStamps();
+  writeLS(LS_SETTINGS, { ...settings, settingsAt, settingsV });
+}
 
 let lastSave = 0;
 // 播放中 timeupdate 很密，进度最多 5 秒落一次盘；落盘顺带把同步推送排上
@@ -81,11 +156,18 @@ function saveProgress(force) {
   const now = Date.now();
   if (!force && now - lastSave < 5000) return;
   lastSave = now;
+  mergeOtherTabs();
   writeLS(LS_PROGRESS, progress);
   writeLS(LS_LAMPORT, lamport);      // 逻辑时钟跟着进度一起落盘
   schedulePush(force ? 1500 : PUSH_EVERY);
 }
-function saveSettings() { writeLS(LS_SETTINGS, settings); }
+function saveSettings(updateVersion = false) {
+  if (!updateVersion) mergeOtherTabs();
+  // 倍速和版本必须一起落盘。只在成功后更新老客户端读取的独立版本键。
+  if (!writeLS(LS_SETTINGS, { ...settings, settingsAt, settingsV }) || !updateVersion) return;
+  writeLS(LS_SETTINGS_AT, settingsAt);
+  writeLS(LS_SETTINGS_V, settingsV);
+}
 
 /* ================= 跨设备同步 =================
  * 存储端是 nginx 的 WebDAV 目录 /sync/（见 podcast/nginx.conf）。
@@ -102,22 +184,30 @@ function saveSettings() { writeLS(LS_SETTINGS, settings); }
  * v 相同时（两台设备并发改同一条）再用设备标签 dv 定序，保证各设备算出同一个结果。
  */
 let deviceId = readLS(LS_DEVICE, null);
-if (typeof deviceId !== 'string' || !/^dev-[a-z0-9]+$/.test(deviceId)) {
+const knownDevice = typeof deviceId === 'string' && /^dev-[a-z0-9]+$/.test(deviceId);
+if (!knownDevice) {
   deviceId = 'dev-' + Math.random().toString(36).slice(2, 10);
   writeLS(LS_DEVICE, deviceId);
 }
 const DEVICE_FILE = deviceId + '.json';
 const DEV_TAG = deviceId.slice(-3);          // 版本相同时的确定性裁决依据
 
-let lamport = Number(readLS(LS_LAMPORT, 0)) || 0;
+let lamport = readLS(LS_LAMPORT, 0);
+if (!validVersion(lamport)) lamport = 0;
 
-function nextVersion() { return ++lamport; }
+function nextVersion() {
+  if (lamport < Number.MAX_SAFE_INTEGER - 1) lamport++;
+  return lamport;
+}
 
 // 置顶状态：按单集记 { on, v, dv }，和进度一样按逻辑版本合并。
 // 老版本只把 id 数组存在 settings.pinned 里，第一次启动时迁移成带版本的记录；
 // 迁移出来的 v 按原数组顺序递增，所以先置顶的仍然排在前面。
-let pins = readLS(LS_PINS, null);
-if (!pins || typeof pins !== 'object' || Array.isArray(pins)) pins = {};
+const pins = readRecords(LS_PINS, true);
+// localStorage 多个键不能原子提交。页面在写到一半时被回收，下次也要从最大版本接着走。
+bumpLamport(settingsV);
+for (const id in progress) bumpLamport(progress[id]?.v);
+for (const id in pins) bumpLamport(pins[id]?.v);
 if (!Object.keys(pins).length
     && Array.isArray(settings.pinned) && settings.pinned.length) {
   for (const id of settings.pinned) {
@@ -129,7 +219,8 @@ if (!Object.keys(pins).length
   writeLS(LS_LAMPORT, lamport);
 }
 
-// UI / 排序用的有序数组：先置顶的在前（版本小的在前），版本相同按设备标签定序
+// 排序、绘制及连播共用一份名次表，避免在每次比较单集时遍历置顶列表。
+let pinRanks;
 function rebuildPinned() {
   settings.pinned = Object.keys(pins)
     .filter((id) => pins[id] && pins[id].on === 1)
@@ -140,13 +231,13 @@ function rebuildPinned() {
       if (da !== db) return da < db ? -1 : 1;
       return a < b ? -1 : a > b ? 1 : 0;
     });
+  pinRanks = new Map(settings.pinned.map((id, i) => [id, i]));
 }
 rebuildPinned();
 
 // 合并时调用：把本地时钟推到所有见过的版本之后
 function bumpLamport(v) {
-  const n = Number(v) || 0;
-  if (n > lamport) lamport = n;
+  if (validVersion(v) && v > lamport) lamport = v;
 }
 
 // 候选 remote 能不能盖掉 local：版本大的赢；版本相同用设备标签定序
@@ -189,8 +280,13 @@ let pulling = false;
 let pushTimer = 0;
 let pushDueAt = 0;
 let lastPull = 0;
-let syncBroken = false;
-let syncSeen = Number(readLS(LS_SYNC_SEEN, 0)) || 0;
+// 上传和拉取可以并行完成，任一方向成功都不能清掉另一方向的故障。
+const syncErrors = new Map();
+let syncPending = readLS(LS_SYNC_PENDING, false) === true;
+let pushFailures = 0;
+let importedRevision = 0;
+// 升级或恢复损坏的本地数据时，慢网下不能用空进度覆盖还没下载到的本机备份。
+let checkOwnBackup = knownDevice && syncSeen[DEVICE_FILE] !== 'self';
 
 function syncPayload() {
   return {
@@ -209,6 +305,10 @@ function syncPayload() {
 // 定时器只保留"最早那个到期时间"：播放中每 5 秒落一次盘，
 // 如果每次都 clearTimeout 重排，20 秒的推送会被无限推迟。
 function schedulePush(delay) {
+  if (!syncPending || !readLS(LS_SYNC_PENDING, false)) {
+    syncPending = true;
+    writeLS(LS_SYNC_PENDING, true);
+  }
   const due = Date.now() + delay;
   if (pushTimer && pushDueAt <= due) return;
   clearTimeout(pushTimer);
@@ -216,13 +316,21 @@ function schedulePush(delay) {
   pushTimer = setTimeout(() => { pushTimer = 0; pushDueAt = 0; syncPush(); }, delay);
 }
 
+function retryPendingPush() {
+  if (syncPending && navigator.onLine !== false && pushFailures < 2) schedulePush(++pushFailures * 10000);
+}
+
 // 同步请求的兜底超时：它是优先级最高的网络动作，但不能因为服务端不回包
 // 就一直占着 pushing / pulling 状态，把后面的同步全部堵死。
-async function fetchSync(url, opts) {
+async function fetchSync(url, opts, read = (res) => res.json()) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, SYNC_TIMEOUT_MS);
   try {
-    return await fetch(url, Object.assign({}, opts, { signal: ctrl.signal }));
+    const res = await fetch(url, { ...opts, signal: ctrl.signal });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    if (res.status === 206 || res.headers.has('Content-Range')) throw new Error('同步数据不完整');
+    // fetch 在收到响应头时就会 resolve。读完正文再清除超时，否则慢连接会一直锁住同步。
+    return await read(res);
   } finally {
     clearTimeout(timer);
   }
@@ -230,29 +338,47 @@ async function fetchSync(url, opts) {
 
 async function syncPush() {
   if (pushing) { schedulePush(1500); return; }
+  if (checkOwnBackup) {
+    if (!pulling) await syncPull();
+    return;
+  }
   pushing = true;
   try {
-    const res = await fetchSync(SYNC_BASE + DEVICE_FILE, {
+    mergeOtherTabs();
+    const uploadedRevision = importedRevision;
+    await fetchSync(SYNC_BASE + DEVICE_FILE, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(syncPayload()),
-    });
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    // 把 body 读完。不读（或 cancel 掉）的话，浏览器会把这条其实已经 201 成功的
-    // PUT 在网络面板里标成 net::ERR_ABORTED，排查问题时很误导。
-    await res.text();
-    syncBroken = false;
+    }, (res) => res.text());
+    // 另一标签的改动可能在等待 PUT 时就被 focus 或 storage 事件合并了。
+    mergeOtherTabs();
+    if (importedRevision !== uploadedRevision) schedulePush(1500);
+    else if (!pushTimer && syncPending) {
+      syncPending = false;
+      writeLS(LS_SYNC_PENDING, false);
+    }
+    pushFailures = 0;
+    syncErrors.delete('push');
   } catch (err) {
-    markSyncBroken(err);
+    reportSyncError('push', err);
+    retryPendingPush();
   } finally {
     pushing = false;
   }
 }
 
-function markSyncBroken(err) {
-  if (syncBroken) return;
-  syncBroken = true;
-  setStatus('同步不可用：' + ((err && err.message) || err));
+function reportSyncError(direction, err) {
+  const message = String(err?.message || err);
+  if (syncErrors.get(direction) !== message) setStatus('同步未完成：' + message);
+  syncErrors.set(direction, message);
+}
+
+// 本机文件读回后会被下一次 PUT 整体替换。只在恢复本机备份时额外核对每条记录。
+function intactBackup(doc) {
+  for (const id in doc.progress) if (!validRecord(doc.progress[id], false)) return false;
+  for (const id in doc.pins) if (!validRecord(doc.pins[id], true)) return false;
+  return doc.settings == null || validLocalSettings(doc.settings, doc.settingsV ?? 0, doc.settingsAt ?? 0);
 }
 
 // 设备文件按 mtime 从新到旧拉：最新的进度通常就在最近更新的那台设备上，
@@ -261,69 +387,137 @@ async function syncPull() {
   if (pulling) return;                 // 启动和回到前台可能同时触发，别拉两遍
   pulling = true;
   lastPull = Date.now();
+  const baseline = presetBaseline();
   try {
-    let list;
+    let list, serverTime;
     try {
-      const res = await fetchSync(SYNC_BASE, { cache: 'no-store' });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      list = await res.json();
-      syncBroken = false;
+      list = await fetchSync(SYNC_BASE, { cache: 'no-store' }, (res) => {
+        serverTime = Date.parse(res.headers.get('Date'));
+        return res.json();
+      });
+      if (!Array.isArray(list) || list.some((f) => typeof f?.name !== 'string')) throw new Error('设备列表格式不对');
     } catch (err) {
-      markSyncBroken(err);
+      reportSyncError('pull', err);
       return;
     }
 
-    const files = (Array.isArray(list) ? list : [])
-      .filter((f) => f && f.type === 'file' && /^dev-[a-z0-9]+\.json$/.test(f.name))
-      .map((f) => ({ name: f.name, mtime: Date.parse(f.mtime) || 0 }))
-      .filter((f) => !syncSeen || f.name !== DEVICE_FILE);
-    if (!files.length) return;
+    const files = list
+      .filter((f) => (f.type == null || f.type === 'file') && /^dev-[a-z0-9]+\.json$/.test(f.name))
+      .map((f) => ({ name: f.name, mtime: typeof f.mtime === 'string' ? Date.parse(f.mtime) || 0 : 0, size: f.size }));
+    // WebDAV 只有秒精度，当秒仍可能有等长写入。用服务端时钟判断该秒是否已经结束，
+    // 缺 Date 时保守复查最新一秒。每台设备单独记录，失败的文件下次再取。
+    const cutoff = serverTime || files.reduce((m, f) => Math.max(m, f.mtime), 0);
+    const nextSeen = {};
+    const todo = [];
+    for (const f of files) {
+      if (f.name === DEVICE_FILE) f.stamp = 'self'; // 本机备份升级后核对一次
+      else if (f.mtime && f.mtime + 1000 <= cutoff && Number.isSafeInteger(f.size) && f.size >= 0) {
+        f.stamp = f.mtime + '-' + f.size;
+      }
+      if (f.stamp && f.stamp === syncSeen[f.name]) nextSeen[f.name] = f.stamp;
+      else todo.push(f);
+    }
+    todo.sort((a, b) => b.mtime - a.mtime || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    // 升级后全量核对一次（含自己的备份）。WebDAV 的 mtime 只有秒精度，
-    // 同一秒写入的其他记录也要复查，逻辑版本会过滤重复数据。
-    const todo = files.filter((f) => !syncSeen || f.mtime >= syncSeen);
-    todo.sort((a, b) => b.mtime - a.mtime);
-
-    let failed = false;
     // 每 8 个文件合并一次：第一批通常就是最近更新的设备，断点能先出来。
-    // mergeDocs 是幂等的，同一个文件重复合并不会产生额外版本。
+    // Promise.all 保留输入顺序。版本、时间相同的设置由文件顺序裁决，不受网速影响。
+    let incomplete = 0;
     for (let i = 0; i < todo.length; i += 8) {
       const batch = todo.slice(i, i + 8);
-      const docs = [];
-      await pool(batch, 8, async (f) => {
+      const results = await Promise.all(batch.map(async (f) => {
         try {
-          const r = await fetchSync(SYNC_BASE + f.name, { cache: 'no-store' });
-          if (r.ok) docs.push(await r.json());
-          else failed = true;
-        } catch (_) { failed = true; }
-      });
-      if (docs.length) mergeDocs(docs);
+          const doc = await fetchSync(SYNC_BASE + f.name, { cache: 'no-store' });
+          if (!isObject(doc)) return;
+          const parts = [doc.progress, doc.pins, doc.settings];
+          if (!parts.some(isObject)) return;
+          // 合并可用部分，但不把坏文件标成已同步，下次仍会尝试恢复。
+          if (parts.some((part) => part != null && !isObject(part))
+              || (f.name === DEVICE_FILE && !intactBackup(doc))) incomplete++;
+          else if (f.stamp) nextSeen[f.name] = f.stamp;
+          return doc;
+        } catch (_) { /* 保留其他成功文件，出错的设备不写标记 */ }
+      }));
+      const docs = results.filter(Boolean);
+      incomplete += batch.length - docs.length;
+      if (docs.length) mergeDocs(docs, { baseline });
     }
 
-    // 全部成功才推进水位；有失败就下次重拉，别把没拿到的文件跳过。
-    if (!failed) {
-      const newest = files.reduce((m, f) => Math.max(m, f.mtime), 0);
-      if (newest > syncSeen) {
-        syncSeen = newest;
-        writeLS(LS_SYNC_SEEN, syncSeen);
-      }
+    syncSeen = nextSeen;
+    if (canSaveSyncStamps) writeLS(LS_SYNC_SEEN, syncSeen);
+    if (checkOwnBackup && (nextSeen[DEVICE_FILE] || !files.some((f) => f.name === DEVICE_FILE))) {
+      checkOwnBackup = false;
+      if (syncPending) schedulePush(1500);
     }
+    if (checkOwnBackup) reportSyncError('pull', '暂时无法完整读取本机备份');
+    else if (incomplete) reportSyncError('pull', '有 ' + incomplete + ' 份收听记录尚未同步');
+    else syncErrors.delete('pull');
   } finally {
     pulling = false;
+    if (checkOwnBackup && syncErrors.has('pull')) retryPendingPush();
   }
 }
 
-function mergeDocs(docs) {
+// 没到 5 秒落盘间隔，播放计时可能已经把内存版本推到了另一个标签的操作之后。
+// 仅当同一设备相对上次落盘明确改变完播状态时，保留两者：本页位置和新的标记。
+function keepTabCompletion(records, previous) {
+  if (!current) return;
+  const id = current.id, local = progress[id], item = records[id];
+  if (local?.dv !== DEV_TAG || item?.dv !== DEV_TAG || item.f == null || !validRecord(item, false)
+      || item.f === (local.f || 0) || versionWins(item, local)) return;
+  const saved = previous && JSON.parse(previous)?.[id];
+  if (!versionWins(item, saved) || item.f === (saved?.f || 0)) return;
+  records[id] = { ...local, f: item.f, c: item.c || 0, v: nextVersion(), u: Date.now() };
+}
+
+function mergeOtherTabs() {
+  const doc = {};
+  for (const [key, previous] of sharedValues) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw === previous) continue;
+      sharedValues.set(key, raw);
+      const value = JSON.parse(raw);
+      if (!isObject(value)) continue;
+      if (key === LS_PROGRESS) {
+        doc.progress = value;
+        keepTabCompletion(value, previous);
+      } else if (key === LS_PINS) doc.pins = value;
+      else {
+        doc.settingsV = value.settingsV ?? readLS(LS_SETTINGS_V, 0);
+        doc.settingsAt = value.settingsAt ?? readLS(LS_SETTINGS_AT, 0);
+        if (validLocalSettings(value, doc.settingsV, doc.settingsAt)) doc.settings = value;
+      }
+    } catch (_) {}
+  }
+  return !!(doc.progress || doc.pins || doc.settings) && mergeDocs([doc], { fromStorage: true });
+}
+
+function presetBaseline() {
+  return { settingsV, settingsAt, speeds: settings.speeds.slice(), speedsRev: settings.speedsRev };
+}
+
+function mergeDocs(docs, { fromStorage = false, baseline } = {}) {
+  if (!fromStorage) mergeOtherTabs();
+  // 分批拉取时，旧客户端的最新速度可以生效，但不能留下前一批次里次新记录的预设。
+  // 两批之间若用户或另一标签页改了设置，改用那次编辑后的预设作为回退值。
+  if (baseline && (baseline.settingsV !== settingsV || baseline.settingsAt !== settingsAt)) {
+    Object.assign(baseline, presetBaseline());
+  }
   let merged = 0;
+  let currentChanged = false;
 
   for (const d of docs) {
-    if (!d || !d.progress) continue;
+    if (!isObject(d?.progress)) continue;
     for (const id in d.progress) {
       const remote = d.progress[id];
-      if (!remote || typeof remote !== 'object') continue;
+      if (!validRecord(remote, false)) continue;
       bumpLamport(remote.v);                       // 见过就推进本地时钟
       const local = progress[id];
-      if (versionWins(remote, local)) { progress[id] = remote; merged++; }
+      if (versionWins(remote, local)) {
+        progress[id] = remote;
+        if (id === current?.id) currentChanged = true;
+        merged++;
+      }
     }
   }
 
@@ -331,20 +525,21 @@ function mergeDocs(docs) {
   // 避免别的设备上的旧记录把刚取消的置顶又推回来。
   let pinMerged = 0;
   for (const d of docs) {
-    if (!d || !d.pins || typeof d.pins !== 'object') continue;
+    if (!isObject(d?.pins)) continue;
     for (const id in d.pins) {
       const remote = d.pins[id];
-      if (!remote || typeof remote !== 'object') continue;
-      if (remote.on !== 0 && remote.on !== 1) continue;
+      if (!validRecord(remote, true)) continue;
       bumpLamport(remote.v);
       const local = pins[id];
       if (!local || versionWins(remote, local)) { pins[id] = remote; pinMerged++; }
     }
   }
   if (pinMerged) {
-    writeLS(LS_PINS, pins);
     rebuildPinned();
-    saveSettings();
+    if (!fromStorage) {
+      writeLS(LS_PINS, pins);
+      saveSettings();
+    }
     merged++;
   }
 
@@ -355,7 +550,9 @@ function mergeDocs(docs) {
 
   let best = null;
   for (const d of docs) {
-    if (!d || !d.settings) continue;
+    if (!d || !d.settings || !validSpeed(d.settings.speed)) continue;
+    if (d.settingsV != null && !validVersion(d.settingsV)) continue;
+    if (d.settingsAt != null && !validTime(d.settingsAt)) continue;
     if (!rankGt(rankOf(d.settingsV, d.settingsAt), mineRank)) continue;
     if (!best || rankGt(rankOf(d.settingsV, d.settingsAt), rankOf(best.settingsV, best.settingsAt))) {
       best = d;
@@ -365,88 +562,176 @@ function mergeDocs(docs) {
     settingsAt = best.settingsAt || 0;
     settingsV = best.settingsV || 0;
     bumpLamport(settingsV);          // 本地时钟跟上去，本地下次改一定"更晚"
-    writeLS(LS_SETTINGS_AT, settingsAt);
-    writeLS(LS_SETTINGS_V, settingsV);
-    if (best.settings.speed > 0) settings.speed = best.settings.speed;
+    settings.speed = best.settings.speed;
     // 预设表只接受不比本地旧的版本（rev 2 起不能被老客户端推回来的表覆盖）
-    const remoteRev = Number(best.settings.speedsRev) || 1;
-    if (Array.isArray(best.settings.speeds) && best.settings.speeds.length
-        && remoteRev >= (Number(settings.speedsRev) || 1)) {
+    const remoteRev = validVersion(best.settings.speedsRev) ? best.settings.speedsRev : 1;
+    if (validSpeeds(best.settings.speeds) && remoteRev >= (baseline || settings).speedsRev) {
       settings.speeds = best.settings.speeds;
       settings.speedsRev = remoteRev;
+    } else if (baseline) {
+      settings.speeds = baseline.speeds.slice();
+      settings.speedsRev = baseline.speedsRev;
     }
-    saveSettings();
+    if (baseline) {
+      baseline.settingsV = settingsV;
+      baseline.settingsAt = settingsAt;
+    }
+    if (!fromStorage) saveSettings(true);
     applySpeed(settings.speed);
     renderSpeedMenu();
     merged++;
   }
 
-  if (!merged) return;
-  saveProgress(true);
-  syncRestoredPosition();
+  if (!merged) return false;
+  // 另一个标签页已把改动落盘。这里只刷新内存，别来回触发新的存储和同步请求。
+  if (fromStorage) importedRevision++;
+  else {
+    saveProgress(true);
+    setStatus('已从其它设备同步');
+  }
+  if (currentChanged) syncRestoredPosition();
   render();
-  setStatus('已从其它设备同步');
-  schedulePush(2000);   // 合并结果回写，别的设备下次也能拿到
+  return true;
 }
 
-// 同步可能在播放器已经摆回来之后才完成：把断点位置跟到最新。
-// 只处理"还没开始播、音源也还没装"的恢复态；用户播过或拖过之后就不要动。
-function syncRestoredPosition() {
-  if (!current || wantPlay || nativeTrackID === current.id || audio.getAttribute('src') || audio.readyState >= 1) return;
+// 尚未装源时直接更新恢复位置。用户明确暂停后，只更新界面和下次播放的目标，
+// 避免 WebKit 在暂停、锁屏保活期间因设置 currentTime 而重新拉流或触发 timeupdate。
+function syncRestoredPosition({ localCompletion = false } = {}) {
+  if (!current || wantPlay || nativeTrackID === current.id || audio.seeking
+      || lastAsState === 'interrupted' || backgroundResumeAt != null) return;
   const pr = progress[current.id];
-  const p = pr && !isFinished(pr) && pr.p > 0 ? pr.p : null;
-  if (pendingSeek === p) return;
-  pendingSeek = p;
+  if (userPaused) {
+    if (!audio.paused && !mediaPausedAtZeroRate) return;
+    if (localCompletion) {
+      // 本机明确撤回完播要从零开始。撤回整批则按撤回后恢复的书签继续。
+      pendingSeek = null;
+      userPaused.position = savedPosition(current);
+    } else {
+      if (pendingSeek != null) return;
+      userPaused.position = isFinished(pr) ? null : pr?.p ?? null;
+    }
+  } else {
+    if (audio.getAttribute('src') || audio.readyState >= 1) return;
+    // 重开后第一下播放前也可以快进、后退。元数据到达前保留用户选好的目标。
+    if (!localCompletion && manualSeekAt && pendingSeek != null) return;
+    const p = savedPosition(current) || null;
+    if (pendingSeek === p) return;
+    pendingSeek = p;
+  }
   updateTimes();
   updateSeekBar();
+  updatePositionState(true);
 }
 
 /* ================= IndexedDB：单集缓存 ================= */
+const FEED_INDEX_KEY = 0; // 订阅 ID 都是字符串。用数字键保存同一事务的索引，不用升级库版本。
 let dbPromise = null;
 function getDB() {
   if (!dbPromise) {
-    dbPromise = new Promise((res, rej) => {
+    const opening = new Promise((res, rej) => {
       const req = indexedDB.open('podcast', 1);
+      const timer = setTimeout(() => rej(new Error('缓存暂不可用')), CACHE_TIMEOUT_MS);
+      req.onblocked = () => { clearTimeout(timer); rej(new Error('缓存被其他页面占用')); };
       req.onupgradeneeded = () => {
         const d = req.result;
         if (!d.objectStoreNames.contains('feeds')) d.createObjectStore('feeds', { keyPath: 'id' });
       };
-      req.onsuccess = () => res(req.result);
-      req.onerror = () => rej(req.error);
+      req.onsuccess = () => {
+        clearTimeout(timer);
+        const db = req.result;
+        if (dbPromise !== opening) { db.close(); return; } // 前面的等待已超时
+        // Safari 清理后台连接后同一页面还会刷新，别一直复用已经关闭的句柄。
+        const release = () => { if (dbPromise === opening) dbPromise = null; };
+        db.onclose = release;
+        db.onversionchange = () => { db.close(); release(); };
+        res(db);
+      };
+      req.onerror = () => { clearTimeout(timer); rej(req.error); };
     });
+    dbPromise = opening;
+    opening.catch(() => { if (dbPromise === opening) dbPromise = null; });
   }
   return dbPromise;
 }
-async function dbGetAll() {
-  try {
-    const d = await getDB();
-    return await new Promise((res, rej) => {
-      const r = d.transaction('feeds', 'readonly').objectStore('feeds').getAll();
-      r.onsuccess = () => res(r.result || []);
-      r.onerror = () => rej(r.error);
-    });
-  } catch (_) { return []; }
+async function feedTransaction(mode, enqueue) {
+  const connection = getDB();
+  const db = await connection;
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('feeds', mode);
+    const abort = (err) => {
+      clearTimeout(timer);
+      try { tx.abort(); } catch (_) {}
+      if (dbPromise === connection) dbPromise = null;
+      db.close();
+      reject(err);
+    };
+    const timer = setTimeout(() => abort(new Error('缓存事务超时')), CACHE_TIMEOUT_MS);
+    tx.onabort = tx.onerror = () => { clearTimeout(timer); reject(tx.error); };
+    try {
+      const request = enqueue(tx.objectStore('feeds'), abort);
+      tx.oncomplete = () => { clearTimeout(timer); resolve(request?.result); };
+    } catch (err) { abort(err); }
+  });
 }
-async function dbPutAll(recs) {
-  if (!recs.length) return;
+async function dbGetAll() {
+  try { return await feedTransaction('readonly', (store) => store.getAll()) || []; }
+  catch (_) { return []; }
+}
+function feedRequestTime() {
+  // 系统时间精度较低时，两个标签页可能在同一毫秒开始刷新。
+  const now = Date.now();
+  const last = readLS(LS_FEED_REQUEST, 0);
+  const at = Number.isFinite(last) && last >= now && last < now + 1000 ? last + 1 : now;
+  writeLS(LS_FEED_REQUEST, at);
+  return at;
+}
+function newerIndex(previous, next) {
+  // 系统时间向后调整后，不能被很久以后的时间戳永久阻止写入。
+  return Number.isFinite(previous?.startedAt) && previous.startedAt > next.startedAt
+    && previous.startedAt <= Date.now() + REFRESH_TIMEOUT_MS;
+}
+async function commitFeedCache(index, records) {
   try {
-    const d = await getDB();
-    await new Promise((res, rej) => {
-      // 整包一次事务写完：40 多个源逐个开事务的话，冷启动要多等几百毫秒
-      const tx = d.transaction('feeds', 'readwrite');
-      const st = tx.objectStore('feeds');
-      for (const r of recs) st.put(r);
-      tx.oncomplete = () => res();
-      tx.onerror = () => rej(tx.error);
+    let saved = false;
+    // 同源多个标签页的读写事务依次执行，比较和提交之间不能插入另一页的写入。
+    const previous = await feedTransaction('readwrite', (store, abort) => {
+      const read = store.get(FEED_INDEX_KEY);
+      read.onsuccess = () => {
+        if (newerIndex(read.result, index)) return;
+        try {
+          if (records) {
+            store.clear();
+            store.put({ ...index, id: FEED_INDEX_KEY });
+            for (const r of records) store.put(r);
+          } else {
+            // 内容未变时只推进请求时间。另一页可能已写入不同版本，不能盲目沿用索引。
+            const saved = read.result;
+            if (saved?.etag !== index.etag || saved?.url !== API_URL || !Array.isArray(saved.feeds)
+                || saved.feeds.length !== feeds.length || !saved.feeds.every((f, i) =>
+                  f?.id === feeds[i].id && f.episodeCount === feeds[i].episodes.length)) return;
+            store.put({ ...read.result, startedAt: index.startedAt });
+          }
+          saved = true;
+        } catch (error) { abort(error); }
+      };
+      return read;
     });
-  } catch (_) { /* 缓存写失败不影响播放 */ }
+    if (newerIndex(previous, index)) return 'superseded';
+    if (!saved) return 'unavailable';
+    if (records && !newerIndex(readLS(LS_INDEX, null), index)) writeLS(LS_INDEX, index);
+    return 'saved';
+  } catch (_) { return 'unavailable'; } // 配额不足也保留上次成功提交的整包
 }
 
 /* ================= 状态 ================= */
 let feeds = [];          // [{id,title,fetchedAt,episodes,err}]
+let beforeNoStore = null; // 临时内容不能随下一次失败源回退而间接写盘。
+let feedTag = null;      // 本页与 IndexedDB 都持有完整副本时，才可跳过同版本的解析和重绘。
 let view = [];           // 当前可见条目（已排序，含被折叠的置顶）
 let renderItems = [];    // 实际铺到列表里的条目（置顶收起时不含置顶部分）
 let rendered = 0;
+let listScope = [];
+const rowsByEpisode = new Map();
 let current = null;      // 正在播放的条目
 let refreshing = false;
 const bars = new Map();  // 单集 id -> 进度条 <i>
@@ -455,19 +740,24 @@ let readAllUndo = null;  // 最近一次「已读本节目」的批次，供「�
 
 /* ================= 小工具 ================= */
 function fmtDur(sec) {
-  sec = Math.max(0, Math.round(sec || 0));
+  sec = Math.round(sec || 0);
+  if (!Number.isSafeInteger(sec) || sec < 0) sec = 0;
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
   const p = (x) => String(x).padStart(2, '0');
   return h ? h + ':' + p(m) + ':' + p(s) : m + ':' + p(s);
 }
+// 仅用本地年月日比较日期，跨午夜和夏令时的长短日都按日历算。
+function calendarDay(date) {
+  return Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+}
 function fmtDate(ms) {
   if (!ms) return '';
   const d = new Date(ms), now = new Date();
+  if (!Number.isFinite(d.getTime())) return '';
   const p = (x) => String(x).padStart(2, '0');
-  const days = (now - d) / 86400000;
-  if (days < 1 && d.getDate() === now.getDate()) return '今天 ' + p(d.getHours()) + ':' + p(d.getMinutes());
-  if (days < 2) return '昨天 ' + p(d.getHours()) + ':' + p(d.getMinutes());
-  if (days >= 0 && days < 7) return Math.floor(days) + ' 天前';
+  const days = calendarDay(now) - calendarDay(d);
+  if (days === 0 || days === 1) return (days ? '昨天 ' : '今天 ') + p(d.getHours()) + ':' + p(d.getMinutes());
+  if (days > 1 && days < 7) return days + ' 天前';
   const md = p(d.getMonth() + 1) + '-' + p(d.getDate());
   return d.getFullYear() === now.getFullYear() ? md : d.getFullYear() + '-' + md;
 }
@@ -493,6 +783,16 @@ function thumbUrl(u) {
   // 本来就在本站的（已经缩过的 / podsync 自己出的图）不必再绕一圈
   if (abs.indexOf(location.origin + '/') === 0) return abs;
   return THUMB_BASE + '?v=2&u=' + encodeURIComponent(abs);
+}
+// 缩略图服务临时无法取得原图时也会返回 200，此时用应用图标代替单像素占位图。
+function installCoverFallback(img) {
+  const fallback = () => {
+    if (img.src !== COVER_FALLBACK) img.src = COVER_FALLBACK;
+  };
+  img.addEventListener('error', fallback);
+  img.addEventListener('load', () => {
+    if (img.naturalWidth === 1 || img.naturalHeight === 1) fallback();
+  });
 }
 function epId(feedId, ep) { return feedId + '/' + (ep.g || ep.u); }
 // 置顶时列表缓存可能仍指向 CDN。用原始 GUID 定位服务器发布的文件，
@@ -534,18 +834,10 @@ function setStatus(s) {
 }
 
 /* ================= 拉取与刷新 ================= */
-async function pool(items, limit, fn) {
-  let idx = 0;
-  const workers = new Array(Math.min(limit, items.length)).fill(0).map(async () => {
-    while (idx < items.length) await fn(items[idx++]);
-  });
-  await Promise.all(workers);
-}
-
 // 刷新整包：服务端已经把 40+ 个 RSS 解析好，这里一次拿完。
 // 用户主动刷新用 no-store 确保回源；启动/自动刷新用 no-cache + ETag，
 // 没有新单集时只收一个 304，在 Tailscale 网络差的时候又快一截。
-async function loadBundle(force, signal) {
+async function loadBundle(force, signal, startedAt) {
   // 仅限制等响应头的时间。收到响应后，大包下载仍可用完剩余的总预算。
   // 手动强刷可能需要服务器重新抓取 RSS，不能用短超时或重复触发回源。
   for (let attempt = 0; ; attempt++) {
@@ -559,9 +851,18 @@ async function loadBundle(force, signal) {
         cache: force ? 'no-store' : 'no-cache', signal: request.signal,
       });
       clearTimeout(timer);
-      if (res.status === 304) return null;
+      if (res.status === 304 && feeds.length) return null;
       if (!res.ok) throw Object.assign(new Error('HTTP ' + res.status), { status: res.status });
-      return await parseBundle(res);
+      if (res.status === 206 || res.headers.has('Content-Range')) throw new Error('订阅包不完整');
+      // 浏览器自动重验证后，脚本看到的仍可能是带完整正文的 200。
+      const cacheable = !/\bno-store\b/i.test(res.headers.get('Cache-Control'));
+      const etag = cacheable ? res.headers.get('ETag') : null;
+      if (etag && etag === feedTag && !res.headers.has('X-Podcast-Offline')
+          && await commitFeedCache({ etag, startedAt }) === 'saved') {
+        res.body?.cancel().catch(() => {});
+        return null;
+      }
+      return await parseBundle(res, etag, cacheable);
     } catch (err) {
       if (signal.aborted) throw new DOMException('取消刷新', 'AbortError');
       const transient = request.signal.aborted || err instanceof TypeError ||
@@ -577,15 +878,21 @@ async function loadBundle(force, signal) {
   }
 }
 
-async function parseBundle(res) {
+async function parseBundle(res, etag, cacheable) {
   const data = await res.json();
   if (!data || !Array.isArray(data.feeds)) throw new Error('订阅包格式不对');
-  return data;
+  return { feeds: data.feeds, etag, cacheable, offline: res.headers.get('X-Podcast-Offline') === '1' };
 }
 
 // 播放优先：刷新整包只有一次请求，正在下载时直接撤掉，把连接让给音频。
 let refreshCtrl = null;
 let refreshFailed = false;
+let managedFeedsChanged = false;
+
+function refreshManagedFeeds() {
+  if (refreshing) managedFeedsChanged = true;
+  else refresh(true);
+}
 
 function recoverFeeds() {
   if (refreshFailed && !refreshing && !document.hidden) refresh(false);
@@ -595,10 +902,71 @@ function holdFeedsForPlayback() {
   try { refreshCtrl.abort(); } catch (_) {}
 }
 
-// 只处理显示文案，保留缓存里的原始标题和单集标识。
+function playableEpisodes(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  return list.filter((e) => {
+    if (typeof e?.u !== 'string' || !e.u.trim()) return false;
+    const key = e.g || e.u;
+    if (seen.has(key)) return false;
+    try {
+      const url = new URL(e.u, document.baseURI);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') return false;
+    } catch (_) { return false; }
+    seen.add(key);
+    return true;
+  });
+}
+
+// 只处理显示文案，保留缓存里的原始标题和单集标识。标题没变时不复制整条数据。
 function displayFeed(feed) {
-  const clean = value => value?.replaceAll(String.fromCharCode(183), ' ');
-  return { ...feed, title: clean(feed.title), episodes: feed.episodes.map(e => ({ ...e, t: clean(e.t) })) };
+  const clean = (value, fallback) => typeof value === 'string' ? value.replaceAll('·', ' ') : fallback;
+  return { ...feed, title: clean(feed.title, feed.id), episodes: feed.episodes.map((e) => {
+    const t = clean(e.t, '(无标题)');
+    return t === e.t ? e : { ...e, t };
+  }) };
+}
+
+function showFeeds(next, etag = null, cacheable = true) {
+  beforeNoStore = cacheable ? null : beforeNoStore ?? feeds;
+  feedTag = etag;
+  feeds = next.map(displayFeed);
+  syncFeedSelect();
+  if (!restorePlayer()) render();
+}
+
+async function restoreCachedFeeds() {
+  const cached = new Map((await dbGetAll()).filter(Boolean).map((r) => [r.id, r]));
+  const saved = cached.get(FEED_INDEX_KEY);
+  const index = new Map();
+  const collect = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const f of list) {
+      if (typeof f?.id === 'string' && f.id && !index.has(f.id)) index.set(f.id, f);
+    }
+  };
+  collect(saved?.feeds);
+  let complete = saved?.url === API_URL && Number.isFinite(saved.fetchedAt) && index.size > 0
+    && index.size === saved.feeds.length && index.size + 1 === cached.size;
+  if (!complete) {
+    // 同一次提交的备用索引可补回节目名和顺序。旧版缓存允许显示，但先联网核对一次。
+    const backup = readLS(LS_INDEX, null);
+    if (Array.isArray(backup?.feeds) && (!saved || backup.fetchedAt === saved.fetchedAt)) {
+      const partial = [...index.values()];
+      index.clear();
+      collect(backup.feeds);
+      collect(partial);
+    }
+    if (saved) collect([...cached.values()].filter((r) => r.fetchedAt === saved.fetchedAt));
+  }
+  const next = [...index.values()].map((f) => {
+    const c = cached.get(f.id);
+    const episodes = playableEpisodes(c?.episodes);
+    if (!c || c.fetchedAt !== saved?.fetchedAt || episodes.length !== f.episodeCount ||
+        episodes.length !== c.episodes?.length) complete = false;
+    return { id: f.id, title: f.title, episodes, fetchedAt: c?.fetchedAt || 0, err: '' };
+  });
+  if (next.length) showFeeds(next, complete ? saved.etag : null);
 }
 
 function countNew(oldEps, newEps) {
@@ -611,6 +979,7 @@ function countNew(oldEps, newEps) {
 
 async function refresh(force) {
   if (refreshing) return;
+  const startedAt = feedRequestTime();
   refreshing = true;
   refreshFailed = false;
   $('refresh').disabled = true;
@@ -624,19 +993,30 @@ async function refresh(force) {
 
   try {
     setStatus(force ? '更新订阅…' : '读取订阅…');
-    const bundle = await loadBundle(force, ctrl.signal);
-    if (syncBroken) syncPull();
+    const bundle = await loadBundle(force, ctrl.signal, startedAt);
+    if (bundle?.offline) {
+      refreshFailed = true; // 下次联网自动回源核对
+      if (feeds.some((f) => f.episodes.length)) { setStatus('离线，显示上次的订阅'); return; }
+    } else if (syncErrors.size) {
+      if (syncErrors.has('pull')) syncPull();
+      if (syncPending) schedulePush(1500);
+    }
     if (!bundle) { setStatus('订阅已是最新'); return; }
 
-    const cached = new Map(feeds.map((f) => [f.id, f]));
+    const fallback = bundle.cacheable ? beforeNoStore ?? feeds : feeds;
+    const cached = new Map(fallback.map((f) => [f.id, f]));
     const at = Date.now();
     const next = [];
+    const ids = new Set();
+    let complete = true;
     let failed = 0, fresh = 0;
 
     for (const raw of bundle.feeds) {
-      if (!raw || !raw.id) continue;
+      if (typeof raw?.id !== 'string' || !raw.id || ids.has(raw.id)) continue;
+      ids.add(raw.id);
       const old = cached.get(raw.id);
-      const list = Array.isArray(raw.episodes) ? raw.episodes : [];
+      const list = playableEpisodes(raw.episodes);
+      if (list.length !== raw.episodes?.length || (!list.length && old?.episodes.length)) complete = false;
       if (raw.err) failed++;
       // 服务端这次没抓到源时会把上次的条目带回来；万一它连磁盘缓存都没有，
       // 先保留本地 IndexedDB 里的旧数据，别因为一次上游故障把列表清空。
@@ -650,17 +1030,31 @@ async function refresh(force) {
         err: raw.err || '',
       });
     }
-    if (!next.length) throw new Error('订阅包为空');
+    if (!next.length || (!next.some((f) => f.episodes.length) && feeds.some((f) => f.episodes.length))) {
+      throw new Error('订阅包为空');
+    }
 
-    feeds = next.map(displayFeed);
-    await dbPutAll(next.map((f) => ({
-      id: f.id, fetchedAt: f.fetchedAt, episodes: f.episodes,
-    })));
-    writeLS(LS_INDEX, { feeds: next.map((f) => ({ id: f.id, title: f.title })) });
-    syncFeedSelect();
-
-    // 列表可能只含最近几集。即使节目暂时消失也保留断点、完播和撤回记录。
-    render();
+    if (bundle.offline || !bundle.cacheable) {
+      showFeeds(next, null, bundle.cacheable);
+      if (bundle.offline) { setStatus('离线，显示上次的订阅'); return; }
+    } else {
+      // 空白首屏无需等写盘。已有列表先等事务判定新旧，避免过期响应清空筛选或改变播放器。
+      const initial = !settings.feed && !current && !feeds.some((f) => f.episodes.length);
+      if (initial) showFeeds(next);
+      const etag = complete && !failed && next.length === bundle.feeds.length ? bundle.etag : null;
+      const index = { startedAt, fetchedAt: at, url: API_URL, etag,
+        feeds: next.map((f) => ({ id: f.id, title: f.title, episodeCount: f.episodes.length })) };
+      const stored = await commitFeedCache(index, next.map((f) => ({
+        id: f.id, fetchedAt: f.fetchedAt, episodes: f.episodes,
+      })));
+      if (stored === 'superseded') {
+        await restoreCachedFeeds();
+        setStatus('订阅已在其他页面更新');
+        return;
+      }
+      if (!initial) showFeeds(next);
+      if (stored === 'saved') feedTag = etag;
+    }
 
     const stamp = new Date().toTimeString().slice(0, 5);
     if (failed) setStatus(stamp + ' 更新完成，' + failed + ' 个源失败');
@@ -679,6 +1073,10 @@ async function refresh(force) {
     if (refreshCtrl === ctrl) refreshCtrl = null;
     refreshing = false;
     $('refresh').disabled = false;
+    if (managedFeedsChanged) {
+      managedFeedsChanged = false;
+      refresh(true);
+    }
   }
 }
 
@@ -699,6 +1097,7 @@ function visibleEpisodes() {
       }
       out.push({
         id: id, e: e, f: f, pr: pr, fin: fin,
+        pinRank: pinRanks.size ? pinRanks.get(id) ?? Infinity : Infinity,
         c: (pr && pr.c) || 0,
         pct: pr && pr.d > 0 ? Math.min(100, (pr.p / pr.d) * 100) : 0,
       });
@@ -709,15 +1108,10 @@ function visibleEpisodes() {
     out.sort((a, b) => (b.c - a.c) || (b.e.p - a.e.p));
   } else {
     // 置顶的是单集：被置顶的那几集排在最前（顺序按置顶先后），其余按发布时间排
-    const pinRank = (it) => {
-      const i = settings.pinned.indexOf(it.id);
-      return i < 0 ? Infinity : i;
-    };
-    out.sort((a, b) => {
-      const pa = pinRank(a), pb = pinRank(b);
-      if (pa !== pb) return pa - pb;
-      return settings.sortDesc ? b.e.p - a.e.p : a.e.p - b.e.p;
-    });
+    const direction = settings.sortDesc ? 1 : -1;
+    out.sort((a, b) => a.pinRank !== b.pinRank
+      ? a.pinRank - b.pinRank
+      : ((b.e.p || 0) - (a.e.p || 0)) * direction);
   }
   return out;
 }
@@ -742,7 +1136,7 @@ function setRowOpen(row, side) {
   }
 }
 
-function attachRowDrawer(row, it) {
+function attachRowDrawer(row, it, slide) {
   const track = row.querySelector('.ep-track');
   const done = row.querySelector('.ep-done');
   const pin = row.querySelector('.ep-pin');
@@ -758,6 +1152,16 @@ function attachRowDrawer(row, it) {
   let decided = false, dragging = false, swallowClick = false;
 
   // 键盘 Tab 到抽屉里的按钮时把对应一侧拉开，否则焦点落在看不见的按钮上
+  slide.addEventListener('focus', () => {
+    // 鼠标点在已打开的行上时，仍由 click 先收起抽屉，避免误播。
+    if (pid === null && openRow) setRowOpen(openRow, null);
+  });
+  row.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && openRow === row) {
+      setRowOpen(row, null);
+      slide.focus({ preventScroll: true });
+    }
+  });
   done.addEventListener('focus', () => {
     if (!row.classList.contains('open-right')) setRowOpen(row, 'right');
   });
@@ -848,11 +1252,35 @@ $('list').addEventListener('scroll', () => {
   if (openRow) setRowOpen(openRow, null);
 }, { passive: true });
 
-function rowEl(it) {
-  const playing = !!(current && current.id === it.id);
-  const pinned = settings.pinned.indexOf(it.id) >= 0;
-  const row = document.createElement('article');
+// 切集只更新高亮与进度，不替换用户刚用键盘或辅助功能选中的播放按钮。
+function showRowProgress(entry, playing, pct) {
+  const { row, it, slide, main } = entry;
+  entry.playing = playing;
+  entry.pct = pct;
   row.className = 'ep' + (it.fin ? ' done' : '') + (playing ? ' playing' : '');
+  slide.setAttribute('aria-current', String(playing));
+  let fill = bars.get(it.id);
+  if (!playing && !pct) {
+    if (fill) {
+      fill.parentNode.remove();
+      bars.delete(it.id);
+    }
+    return;
+  }
+  if (!fill) {
+    const bar = document.createElement('span');
+    bar.className = 'ep-bar';
+    fill = document.createElement('i');
+    bar.appendChild(fill);
+    main.appendChild(bar);
+    bars.set(it.id, fill);
+  }
+  fill.style.width = pct.toFixed(1) + '%';
+}
+
+function rowEl(it) {
+  const pinned = it.pinRank !== Infinity;
+  const row = document.createElement('article');
   row.dataset.id = it.id;
 
   // 封面走服务端缩略图（见 podcast/thumbs/）：原站大图一次都不该由客户端去拉 ——
@@ -866,15 +1294,13 @@ function rowEl(it) {
   cover.referrerPolicy = 'no-referrer';
   cover.fetchPriority = 'low';        // 永远别跟音频抢带宽
   const coverSrc = thumbUrl(it.e.i);
-  // 没封面（feed 里没有 image，或缩略图抓取失败）就用 PWA 图标占位，
-  // 比留个空白格好认；once 是防止占位图自己也失败时反复触发。
+  installCoverFallback(cover);
   cover.src = coverSrc || COVER_FALLBACK;
-  cover.addEventListener('error', () => { cover.src = COVER_FALLBACK; }, { once: true });
 
-  const main = document.createElement('div');
+  const main = document.createElement('span');
   main.className = 'ep-main';
 
-  const meta = document.createElement('div');
+  const meta = document.createElement('span');
   meta.className = 'ep-meta';
   // 「最近完播」视图里显示完播时间 —— 列表就是按它排的
   meta.textContent = it.f.title + '  '
@@ -887,22 +1313,12 @@ function rowEl(it) {
     meta.insertBefore(mark, meta.firstChild);
   }
 
-  const title = document.createElement('div');
+  const title = document.createElement('span');
   title.className = 'ep-title';
   title.textContent = it.e.t;
 
   main.appendChild(meta);
   main.appendChild(title);
-
-  if (it.pct > 0 || playing) {
-    const bar = document.createElement('div');
-    bar.className = 'ep-bar';
-    const fill = document.createElement('i');
-    fill.style.width = it.pct.toFixed(1) + '%';
-    bar.appendChild(fill);
-    main.appendChild(bar);
-    bars.set(it.id, fill);
-  }
 
   const done = document.createElement('button');
   done.className = 'ep-done';
@@ -912,6 +1328,7 @@ function rowEl(it) {
   done.appendChild(doneIco);
   done.setAttribute('aria-pressed', String(!!it.fin));
   done.title = it.fin ? '取消已完播' : '标记为已完播';
+  done.setAttribute('aria-label', done.title + '：' + it.e.t);
 
   const drawer = document.createElement('div');
   drawer.className = 'ep-drawer';
@@ -942,8 +1359,11 @@ function rowEl(it) {
   leftDrawer.appendChild(pin);
   leftDrawer.appendChild(readAll);
 
-  const slide = document.createElement('div');
+  const slide = document.createElement('button');
+  slide.type = 'button';
   slide.className = 'ep-slide';
+  slide.setAttribute('aria-label', '播放' + it.e.t + '，' + meta.textContent +
+    (pinned ? '，置顶' : '') + (it.fin ? '，已完播' : ''));
   slide.appendChild(cover);
   slide.appendChild(main);
 
@@ -954,7 +1374,10 @@ function rowEl(it) {
   track.appendChild(drawer);
   row.appendChild(track);
 
-  attachRowDrawer(row, it);
+  attachRowDrawer(row, it, slide);
+  const entry = { row, slide, main, it };
+  showRowProgress(entry, it.id === current?.id, it.pct);
+  rowsByEpisode.set(it.e, entry);
   return row;
 }
 
@@ -993,6 +1416,37 @@ function syncPinToggle(count) {
   btn.setAttribute('aria-label', label);
 }
 
+// 同一份目录里切集、同步进度或移动置顶时，保留滚动深度、封面和未变行的事件处理器。
+// 先移除失效行，再从哨兵向前补齐，移除一集时无需逐个移动后面的所有节点。
+function updateRenderedRows(list) {
+  rendered = Math.min(Math.max(PAGE_SIZE, rendered), renderItems.length);
+  const keep = new Set();
+  for (let i = 0; i < rendered; i++) {
+    const it = renderItems[i];
+    const previous = rowsByEpisode.get(it.e);
+    if (!previous) continue;
+    const old = previous.it;
+    if (it.f !== old.f || it.fin !== old.fin || it.c !== old.c ||
+        (it.pinRank === Infinity) !== (old.pinRank === Infinity)) continue;
+    const playing = it.id === current?.id;
+    if (playing !== previous.playing || it.pct !== previous.pct) showRowProgress(previous, playing, it.pct);
+    keep.add(it.e);
+  }
+  for (const [episode, entry] of rowsByEpisode) {
+    if (keep.has(episode)) continue;
+    entry.row.remove();
+    bars.delete(entry.it.id);
+    rowsByEpisode.delete(episode);
+  }
+  let before = sentinel;
+  for (let i = rendered - 1; i >= 0; i--) {
+    const it = renderItems[i];
+    const row = rowsByEpisode.get(it.e)?.row ?? rowEl(it);
+    if (row.nextSibling !== before) list.insertBefore(row, before);
+    before = row;
+  }
+}
+
 function render() {
   view = visibleEpisodes();
   // 置顶项按排序一定在列表最前；收起时只把它们从 DOM 里拿掉，
@@ -1000,18 +1454,26 @@ function render() {
   let pinnedCount = 0;
   if (!settings.doneView) {
     while (pinnedCount < view.length
-        && settings.pinned.indexOf(view[pinnedCount].id) >= 0) pinnedCount++;
+        && view[pinnedCount].pinRank !== Infinity) pinnedCount++;
   }
   renderItems = pinnedCount && settings.pinnedCollapsed ? view.slice(pinnedCount) : view;
-  rendered = 0;
-  bars.clear();
-  openRow = null;   // 整列重建，旧的行引用作废
+  if (openRow) setRowOpen(openRow, null);
   const list = $('list');
-  list.innerHTML = '';
-  list.appendChild(sentinel);   // 哨兵始终留在列表末尾
-  if (settings.doneView && readAllUndo) list.insertBefore(undoBannerEl(), sentinel);
+  const scope = [feeds, settings.feed, settings.doneView, settings.hideFinished, settings.sortDesc,
+    settings.pinnedCollapsed, settings.doneView && readAllUndo, new Date().toDateString()];
+  if (rendered && scope.every((value, i) => value === listScope[i])) {
+    updateRenderedRows(list);
+  } else {
+    rendered = 0;
+    bars.clear();
+    rowsByEpisode.clear();
+    list.innerHTML = '';
+    list.appendChild(sentinel);
+    if (settings.doneView && readAllUndo) list.insertBefore(undoBannerEl(), sentinel);
+    renderMore();
+  }
+  listScope = scope;
   syncPinToggle(pinnedCount);
-  renderMore();
   fill();
 
   if (nativePlayback) syncNativeQueue();
@@ -1056,7 +1518,7 @@ function jumpToPlaying() {
   let idx = renderItems.findIndex((it) => it.id === current.id);
   // 当前集被收起的置顶栏挡住了：先展开再跳，别只提示"不在列表里"
   if (idx < 0 && !settings.doneView && settings.pinnedCollapsed
-      && settings.pinned.indexOf(current.id) >= 0
+      && pinRanks.has(current.id)
       && view.some((it) => it.id === current.id)) {
     settings.pinnedCollapsed = false;
     saveSettings();
@@ -1069,10 +1531,12 @@ function jumpToPlaying() {
   }
   while (rendered <= idx && rendered < renderItems.length) renderMore();
   const row = $('list').querySelector('.ep.playing');
-  if (row) row.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (row) row.scrollIntoView({ block: 'center', behavior: reduceMotion ? 'auto' : 'smooth' });
 }
 
 function toggleDone(it) {
+  mergeOtherTabs();
   const wasDone = isFinished(progress[it.id]);
   const base = progress[it.id] || {};
   // 取消完播写成"墓碑"（f=0、位置归零）而不是删掉 —— 删掉的条目会被别的设备的
@@ -1082,6 +1546,7 @@ function toggleDone(it) {
   pr.p = wasDone ? 0 : (base.p || 0);
   touchProgress(it.id, null);        // 记一个新版本，撤回也会正确传播到其它设备
   saveProgress(true);
+  if (current?.id === it.id) syncRestoredPosition({ localCompletion: true });
   setStatus(wasDone ? '已撤回完播：' + it.e.t : '已标记完播：' + it.e.t);
   render();
 }
@@ -1090,6 +1555,7 @@ function toggleDone(it) {
 // 置顶状态按单集记版本，跟进度一样跨设备同步；取消置顶写一个 on=0 的墓碑，
 // 避免别的设备上的旧记录把刚取消的置顶又推回来。
 function togglePin(it) {
+  mergeOtherTabs();
   const on = !(pins[it.id] && pins[it.id].on === 1);
   pins[it.id] = { on: on ? 1 : 0, v: nextVersion(), dv: DEV_TAG };
   writeLS(LS_PINS, pins);
@@ -1104,6 +1570,7 @@ function togglePin(it) {
 
 // 把某个节目的所有未读单集一次标为已读，并记住改之前的进度，供「最近完播」撤回。
 function readAllFeed(f) {
+  mergeOtherTabs();
   const items = [];
   for (const e of f.episodes) {
     const id = epId(f.id, e);
@@ -1116,7 +1583,7 @@ function readAllFeed(f) {
     const np = setFinished(id, true);
     np.d = (prev && prev.d) || e.d || 0;
     touchProgress(id, null);
-    items.push({ id: id, prev: prev });
+    items.push({ id, prev, v: np.v });
   }
 
   if (!items.length) {
@@ -1127,16 +1594,22 @@ function readAllFeed(f) {
 
   readAllUndo = { feedId: f.id, title: f.title, count: items.length, items: items };
   saveProgress(true);
+  if (current && items.some((it) => it.id === current.id)) syncRestoredPosition({ localCompletion: true });
   setStatus('已读《' + f.title + '》' + items.length + ' 集，可在「最近完播」撤回');
   render();
 }
 
 function undoReadAll() {
+  mergeOtherTabs();
   const batch = readAllUndo;
   if (!batch) return;
+  let restored = 0;
+  let currentRestored = false;
   for (const it of batch.items) {
+    // 批量标记之后本机可能继续收听，别的设备也可能上传新断点。撤回只动未改过的记录。
+    const pr = progress[it.id];
+    if (!pr || pr.v !== it.v || pr.dv !== DEV_TAG) continue;
     // 和 toggleDone 一样写墓碑：删掉条目会被别的设备的旧记录同步回来
-    const pr = progress[it.id] || (progress[it.id] = { p: 0, d: 0 });
     if (it.prev) {
       pr.f = it.prev.f;
       pr.c = it.prev.c;
@@ -1148,10 +1621,13 @@ function undoReadAll() {
       pr.p = 0;
     }
     touchProgress(it.id, null);
+    if (it.id === current?.id) currentRestored = true;
+    restored++;
   }
   readAllUndo = null;
-  saveProgress(true);
-  setStatus('已撤回《' + batch.title + '》的批量已读');
+  if (restored) saveProgress(true);
+  if (currentRestored) syncRestoredPosition({ localCompletion: true });
+  setStatus('已撤回《' + batch.title + '》' + restored + ' 集的批量已读');
   render();
 }
 
@@ -1180,6 +1656,7 @@ let stallFrom = 0;
 // 切后台/来电/加载失败都可能让元素停在 paused=false 却没声音的状态，
 // 之后点播放反而执行 pause，于是"暂停了再也回不来"。
 let wantPlay = false;
+let userPaused = null;      // 只记录用户主动暂停，系统中断、断流和换源不参与跨设备续播
 
 // iOS 的 <audio> 一旦自然播完（ended），WebKit 会关掉本页的 audio session：
 // 前台还能重新 play()，后台会被直接拒绝，锁屏/控制中心的按钮随之全部失灵。
@@ -1381,6 +1858,7 @@ function clearPlayWatchdog() {
 // 用 pendingSeek / 已保存的进度，别让界面显示成 0:00。
 function currentPosition() {
   if (pendingSeek != null) return pendingSeek;
+  if (userPaused?.position != null) return userPaused.position;
   if (nativePlayback) return nativeState && nativeState.id === current?.id ? nativeState.position : 0;
   return isFinite(audio.currentTime) ? Math.max(audio.currentTime, 0) : 0;
 }
@@ -1391,7 +1869,7 @@ function savedPosition(it) {
 }
 
 function safeResumePos(fallback) {
-  if (pendingSeek != null) return pendingSeek;
+  if (pendingSeek != null || userPaused?.position != null) return currentPosition();
   if (audio.readyState >= 1 && !audio.error) return currentPosition();
   return lastTime || savedPosition(current) || fallback || 0;
 }
@@ -1547,10 +2025,19 @@ function reloadAt(pos, hard) {
   callPlay();
 }
 
+function resumePausedPosition() {
+  const position = userPaused?.position;
+  userPaused = null;
+  if (position == null) return false;
+  pendingSeek = position;
+  return true;
+}
+
 // 想继续播（锁屏播放键、回来点播放、从后台恢复）都走这里
 function requestPlay() {
   if (nativePlayback) { if (current) playNative(current); return; }
   if (!current) return;
+  resumePausedPosition();
   const fromZeroRate = mediaPausedAtZeroRate;
   mediaPausedAtZeroRate = false;
   if (fromZeroRate) keepAliveStop();
@@ -1560,7 +2047,7 @@ function requestPlay() {
   playDeniedHidden = false;
   holdFeedsForPlayback();              // 音频要起播，正在下载的条目包先让路
   audio.loop = true;                   // 任何路径都不要让元素自然 ended
-  audio.playbackRate = settings.speed;
+  if (!fromZeroRate) audio.playbackRate = settings.speed;
   const at = safeResumePos(0);
   // 上次加载失败、系统把 src 清掉了、断流停在截断的结尾，或这是本页第一次播放：
   // 直接 play() 救不回来。iOS 26 的 PWA 重开后尤其明显，必须在 play() 前
@@ -1591,6 +2078,8 @@ function requestPlay() {
   if (at > 0 && audio.readyState < 1) pendingSeek = at;
   applyPendingSeek();
   if (fromZeroRate) {
+    // 先提交同步断点，再解冻音频，避免从旧位置短暂出声。
+    audio.playbackRate = settings.speed;
     // 元素在 0 倍速期间从没 pause 过，恢复速率不会再派发 play/playing，
     // 播放器图标和媒体会话状态得在这里补上。
     setPlayIcon(true);
@@ -1603,7 +2092,8 @@ function requestPlay() {
   callPlay();
 }
 
-function cancelPlaybackIntent() {
+function cancelPlaybackIntent(byUser = false) {
+  userPaused = byUser ? userPaused || { position: null } : null;
   backgroundResumeAt = null;
   wantPlay = false;
   playCall++;
@@ -1619,7 +2109,7 @@ function userPause() {
   mediaPausedAtZeroRate = false;
   keepAliveStop();
   if (backgroundResumeAt != null) audio.playbackRate = settings.speed;
-  cancelPlaybackIntent();
+  cancelPlaybackIntent(true);
   audio.pause();
   syncPlaybackState();
   setupMediaSession();
@@ -1806,12 +2296,12 @@ function scheduleResume(reason) {
 }
 
 audio.addEventListener('loadedmetadata', () => {
-  audio.playbackRate = settings.speed;
+  if (!mediaPausedAtZeroRate) audio.playbackRate = settings.speed;
   diagEvent('meta', { seek: pendingSeek == null ? -1 : Math.round(pendingSeek), dur: Math.round((audio.duration || 0) * 10) / 10 });
   applyPendingSeek();
   lastTime = audio.currentTime;
   lastTimeAt = Date.now();
-  if (current) {
+  if (current && userPaused?.position == null) {
     const d = displayDuration();
     if (d > 0) {
       touchProgress(current.id, { d: d });
@@ -1846,7 +2336,7 @@ audio.addEventListener('canplay', () => {
 audio.addEventListener('emptied', () => {
   diagEvent('emptied');
   // 自己换源会先清 lastTime；WebKit 自行卸载时保留最后确认的位置。
-  if (current && pendingSeek == null && lastTime > 0) {
+  if (current && pendingSeek == null && userPaused?.position == null && lastTime > 0) {
     pendingSeek = lastTime;
     lastTime = 0;
   }
@@ -1873,7 +2363,7 @@ audio.addEventListener('seeked', () => {
 audio.addEventListener('timeupdate', () => {
   // 20 秒留一个采样点，区分后台时间仍在推进和媒体元素卡住。
   if (Date.now() - diagSampleAt > 20000) { diagSampleAt = Date.now(); diagEvent('tick'); }
-  if (!current || !audio.duration || audio.seeking) return;
+  if (!current || !audio.duration || audio.seeking || userPaused?.position != null) return;
   confirmPendingSeek();
   if (pendingSeek != null) return;
   if (maybeWrapped(lastTime, audio.currentTime)) { onTrackWrapped(); return; }
@@ -1940,6 +2430,7 @@ function updatePositionState(force, posOverride) {
 // 否则 currentTime 赋值会被元素直接丢掉。
 function seekTo(t) {
   if (!current || !isFinite(t)) return;
+  if (userPaused) userPaused.position = null;
   t = Math.max(0, t);
   const d = displayDuration();
   // 不要正好拖到 duration：loop 下会被当成回卷，自动跳到下一集。
@@ -2033,6 +2524,7 @@ audio.addEventListener('play', () => {
   if (mediaPausedAtZeroRate) { try { audio.playbackRate = 0; } catch (_) {} return; }
   keepAliveStop();
   wantPlay = true;    // 系统默认控件直接 play() 时也把意图接回来
+  if (resumePausedPosition()) applyPendingSeek();
   playDeniedHidden = false;
   lastPlayStartAt = Date.now();
   if (audio.playbackRate !== settings.speed) audio.playbackRate = settings.speed;
@@ -2243,7 +2735,7 @@ function setupMediaSession() {
     }
     mediaPausedAtZeroRate = true;
     keepAliveStart();
-    cancelPlaybackIntent();
+    cancelPlaybackIntent(true);
     stopSeekTicker();
     updateSeekBar();
     updateTimes();
@@ -2287,9 +2779,7 @@ syncBarsInset();   // 首次量一遍，别等 ResizeObserver 的异步回调
 // feed 里给的封面地址可能根本不存在（本地 TTS 的 /tts/cover.jpg 就是），
 // 加载失败就退回 PWA 图标，别让播放器左上角空一块。
 const plImg = $('plImg');
-plImg.addEventListener('error', () => {
-  if (plImg.src !== COVER_FALLBACK) plImg.src = COVER_FALLBACK;
-});
+installCoverFallback(plImg);
 
 // 把播放器界面摆到某一集（音源由调用方负责）
 function showPlayer(it) {
@@ -2315,6 +2805,7 @@ function play(it) {
     return;
   }
 
+  userPaused = null;
   wantPlay = true;                         // 音频优先，刷新包别再来抢连接
   mediaPausedAtZeroRate = false;
   keepAliveStop();
@@ -2381,8 +2872,7 @@ function onPlayError(err, startedHidden) {
 // 列表顺序的排序键：[置顶名次, 时间]。字典序越小越靠前，和 visibleEpisodes()
 // 的排序保持一致；置顶的条目按置顶先后排在前面。
 function listOrderKey(id, p) {
-  const pin = settings.pinned.indexOf(id);
-  return [pin < 0 ? Infinity : pin, settings.sortDesc ? -p : p];
+  return [pinRanks.get(id) ?? Infinity, (p || 0) * (settings.sortDesc ? -1 : 1)];
 }
 function keyBefore(a, b) {
   return a[0] !== b[0] ? a[0] < b[0] : a[1] < b[1];
@@ -2394,13 +2884,16 @@ function* upcomingEpisodes() {
   if (!current) return;
   // 用排序键而不是数组下标定位：当前这条因为完播被隐藏了也照样能算出下一条
   const curKey = listOrderKey(current.id, current.e.p);
+  let passedCurrent = false;
   for (const f of feeds) {
     if (settings.feed && settings.feed !== f.id) continue;
     for (const e of f.episodes) {
       const id = epId(f.id, e);
-      if (id === current.id || isFinished(progress[id])) continue;
+      if (id === current.id) { passedCurrent = true; continue; }
+      if (isFinished(progress[id])) continue;
       const key = listOrderKey(id, e.p);
-      if (keyBefore(curKey, key)) yield { key, id, e, f };
+      // 同时发布或都没有日期的单集，沿用列表稳定排序保留的源内遍历顺序。
+      if (keyBefore(curKey, key) || (passedCurrent && !keyBefore(key, curKey))) yield { key, id, e, f };
     }
   }
 }
@@ -2522,12 +3015,11 @@ if (nativePlayback) window.receivePodcastPlayback = (state) => {
   }
   if (state.progress.length) {
     // 本地保存成功后才允许原生播放器移除这批断点。
-    try {
-      localStorage.setItem(LS_PROGRESS, JSON.stringify(progress));
-      localStorage.setItem(LS_LAMPORT, JSON.stringify(lamport));
+    mergeOtherTabs();
+    if (writeLS(LS_PROGRESS, progress) && writeLS(LS_LAMPORT, lamport)) {
       nativePlayback.postMessage({ action: 'ack', revision: nativeRevision });
       schedulePush(PUSH_EVERY);
-    } catch (_) {}
+    }
   }
   if (nativeReady) { nativeReady(); nativeReady = null; }
   if (state.sequence < nativeSequence) return;
@@ -2595,13 +3087,13 @@ function applySpeed(v) {
 function bumpSettings() {
   settingsAt = Date.now();
   settingsV = nextVersion();
-  writeLS(LS_SETTINGS_AT, settingsAt);
-  writeLS(LS_SETTINGS_V, settingsV);
+  saveSettings(true);
+  writeLS(LS_LAMPORT, lamport);
 }
 
 function setSpeed(v) {
+  mergeOtherTabs();
   applySpeed(v);
-  saveSettings();
   bumpSettings();
   schedulePush(1200);
 }
@@ -2613,7 +3105,6 @@ function applySpeedPresetRev() {
   settings.speedsRev = SPEEDS_REV;
   settings.speeds = DEFAULT_SPEEDS.slice();
   if (settings.speeds.indexOf(settings.speed) < 0) settings.speed = DEFAULT_SPEED;
-  saveSettings();
   bumpSettings();
   applySpeed(settings.speed);
   renderSpeedMenu();
@@ -2731,11 +3222,11 @@ function parseSpeeds(text) {
 }
 
 function saveSpeedEdit() {
+  mergeOtherTabs();
   const r = parseSpeeds($('speedInput').value);
   if (r.err) { $('speedErr').textContent = r.err; return; }
   settings.speeds = r.speeds;
   settings.speed = r.speeds.indexOf(settings.speed) >= 0 ? settings.speed : r.speeds[0];
-  saveSettings();
   bumpSettings();
   applySpeed(settings.speed);
   renderSpeedMenu();
@@ -2778,12 +3269,12 @@ $('manage')?.addEventListener('click', async () => {
     document.body.append(panel);
     panel.showModal();
     const dispose = mount(host, () => panel.close(), settings.feed);
-    panel.addEventListener('close', () => {
+    panel.addEventListener('close', async () => {
       const changed = dispose();
       panel.remove();
       trigger.disabled = false;
       $('filterBtn').focus({ preventScroll: true });
-      if (changed) refresh(true);
+      if (await changed) refreshManagedFeeds();
     }, { once: true });
   } catch (err) {
     panel.remove();
@@ -2842,6 +3333,7 @@ $('plClose').addEventListener('click', () => {
   closeSpeedEdit();
   saveProgress(true);
   audio.pause();
+  userPaused = null;
   pendingSeek = null;
   playedThisPage = false;          // 下次再播还是按冷启动处理
   sourceFresh = false;
@@ -2914,6 +3406,7 @@ function handleForeground(awayMs, fromPersisted, returnedFromHide) {
   const now = Date.now();
   if (!fromPersisted && !returnedFromHide && awayMs === 0 && now - lastForegroundAt < 400) return;
   lastForegroundAt = now;
+  mergeOtherTabs();
   onForeground(awayMs);
   recoverFeeds();
   if (returnedFromHide || fromPersisted || awayMs > 0) {
@@ -2978,6 +3471,10 @@ window.addEventListener('focus', () => {
   wasHidden = false;
   handleForeground(away, false, fromHide);
 });
+window.addEventListener('storage', (ev) => {
+  if (ev.key === LS_LAMPORT) bumpLamport(Number(ev.newValue));
+  if (ev.key === LS_PROGRESS && current) mergeOtherTabs();
+});
 window.addEventListener('pagehide', () => {
   diagEvent('pagehide');
   if (!hiddenAt) hiddenAt = Date.now();
@@ -2985,6 +3482,8 @@ window.addEventListener('pagehide', () => {
   saveProgress(true);
 });
 window.addEventListener('online', () => {
+  if (syncPending) schedulePush(1500);
+  if (syncErrors.has('pull') || Date.now() - lastPull > PULL_EVERY) syncPull();
   recoverFeeds();
   if (nativePlayback) return;
   if (!current || !wantPlay) return;
@@ -3058,19 +3557,28 @@ function syncFeedSelect() {
 // 按上次记住的单集把播放器摆回来（不自动播放，位置从进度里带出），
 // 用户点一下就能接着听。
 function restorePlayer() {
-  const saved = readLS(LS_CURRENT, null);
-  if (!saved || !saved.id || current) return;
+  // 离线重开后可能等到联网才拿到这集。
+  const saved = current || readLS(LS_CURRENT, null);
+  if (typeof saved?.id !== 'string') return false;
   let hit = null;
   for (const f of feeds) {
+    if (!saved.id.startsWith(f.id + '/')) continue;
     for (const e of f.episodes) {
       if (epId(f.id, e) === saved.id) { hit = { id: saved.id, e: e, f: f }; break; }
     }
     if (hit) break;
   }
-  if (!hit) return;
+  if (!hit) return false;
+  if (current && (wantPlay || nativeTrackID === current.id || audio.getAttribute('src') || audio.readyState >= 1)) {
+    // 同一 GUID 的签名地址和时长可能变化。保留正在使用的音源和断点，重试时取新地址。
+    current = hit;
+    return false;
+  }
+  if (!current) {
+    manualSeekAt = 0;
+    pendingSeek = savedPosition(hit) || null;
+  }
   current = hit;
-  const pr = progress[hit.id];
-  pendingSeek = pr && !isFinished(pr) && pr.p > 0 ? pr.p : null;
   // 这里不要设置 src / load()。iOS 26 的 PWA 重开后，先给 <audio> 装源、
   // 之后再 play() 会卡成"play() resolve 但完全没声音"（WebKit bug 295518）；
   // 音源留到用户点播放、在同一个手势里再设（见 requestPlay / play）。
@@ -3080,10 +3588,15 @@ function restorePlayer() {
   sourceFresh = false;
   showPlayer(hit);
   setupMediaSession();
+  return true;
 }
 
 /* ================= 启动 ================= */
 async function boot() {
+  // 后台安装外壳，不必等一次最长 45 秒的订阅刷新完成。
+  if (!nativePlayback && 'serviceWorker' in navigator) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
   applySpeedPresetRev();   // 预设表改版要赶在第一次渲染/同步之前
   applyTheme();
   renderSpeedMenu();
@@ -3091,30 +3604,12 @@ async function boot() {
   syncToolbar();
 
   // 先用缓存渲染，秒开；再去后台对账
-  const cachedIndex = readLS(LS_INDEX, null);
-  const hasCache = !!(cachedIndex && cachedIndex.feeds && cachedIndex.feeds.length);
-  if (hasCache) {
-    feeds = cachedIndex.feeds.map((f) => Object.assign({}, f, { episodes: [], fetchedAt: 0, err: '' }));
-    const cached = new Map((await dbGetAll()).map((r) => [r.id, r]));
-    for (const f of feeds) {
-      const c = cached.get(f.id);
-      if (c) {
-        f.episodes = c.episodes || [];
-        f.fetchedAt = c.fetchedAt || 0;
-      }
-    }
-    feeds = feeds.map(displayFeed);
-    syncFeedSelect();
-    render();
-  }
+  await restoreCachedFeeds();
 
   // 缓存列表滚动不依赖同步和刷新完成。
   new IntersectionObserver((entries) => {
     if (entries.some((e) => e.isIntersecting)) renderMore();
   }, { root: $('list'), rootMargin: '600px' }).observe(sentinel);
-
-  // 播放器先用本地缓存摆回来，不排在同步/刷新后面
-  restorePlayer();
 
   if (nativePlayback) {
     await Promise.race([new Promise((resolve) => {
@@ -3125,17 +3620,13 @@ async function boot() {
 
   // 同步优先，但启动只等一小会儿：拿到最新进度就够，慢的部分转到后台。
   await Promise.race([syncPull(), delay(SYNC_BOOT_WAIT_MS)]);
+  if (syncPending) schedulePush(1500);
   await refresh(false);
-  syncFeedSelect();
-  restorePlayer();          // 首次启动此时才拿到 feed 数据，再试一次
+  if (!feeds.length) syncFeedSelect();
 
   // 本机已有置顶（包括刚迁移出来的旧数据）就回写一次设备文件，
   // 别的设备下次同步才能拿到；置顶记录不多，一次 PUT 很便宜。
   if (Object.keys(pins).length) schedulePush(2500);
-
-  if (!nativePlayback && 'serviceWorker' in navigator) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
-  }
 }
 
 boot();

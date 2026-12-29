@@ -7,11 +7,12 @@ import ImageIO
 import CryptoKit
 
 // AVFoundation 给出偏移量和长度。拖动进度条时，立即终止旧请求的后续分段。
-private final class SMBStream: NSObject, AVAssetResourceLoaderDelegate {
+private final class SMBStream: NSObject, @preconcurrency AVAssetResourceLoaderDelegate {
     let asset: AVURLAsset
     private let folder: SMBFolder
     private let item: SMBEntry
-    private var reads: [ObjectIdentifier: Task<Void, Never>] = [:]
+    // resourceLoader 的回调队列固定为 .main，读任务也在主线程登记和移除。
+    @MainActor private var reads: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(_ folder: SMBFolder, _ item: SMBEntry) {
         self.folder = folder
@@ -21,8 +22,9 @@ private final class SMBStream: NSObject, AVAssetResourceLoaderDelegate {
         asset.resourceLoader.setDelegate(self, queue: .main)
     }
 
-    func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
+    @MainActor func resourceLoader(_ resourceLoader: AVAssetResourceLoader,
                         shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
+        guard item.size > 0 else { request.finishLoading(with: SMBError.unreadable); return true }
         if let info = request.contentInformationRequest {
             info.contentLength = item.size
             info.contentType = item.type.identifier
@@ -32,15 +34,17 @@ private final class SMBStream: NSObject, AVAssetResourceLoaderDelegate {
         let key = ObjectIdentifier(request)
         reads[key] = Task { @MainActor [weak self, folder, item] in
             defer { self?.reads[key] = nil }
-            var offset = max(data.currentOffset, data.requestedOffset)
-            let end = data.requestsAllDataToEndOfResource ? item.size :
-                min(item.size, data.requestedOffset + Int64(data.requestedLength))
             do {
+                let window = try item.streamRange(requested: data.requestedOffset, current: data.currentOffset,
+                                                  length: data.requestedLength, toEnd: data.requestsAllDataToEndOfResource)
+                var offset = window.lowerBound
+                let end = window.upperBound
                 while offset < end {
                     try Task.checkCancellation()
-                    let range = offset..<min(end, offset + 512 * 1024)
+                    let range = offset..<(offset + min(512 * 1024, end - offset))
                     let piece: Data = try await folder.read(item, range: range)
-                    guard !request.isCancelled, !Task.isCancelled else { return }
+                    guard !request.isCancelled else { return }
+                    try Task.checkCancellation()
                     guard !piece.isEmpty else { throw SMBError.unreadable }
                     data.respond(with: piece)
                     offset += Int64(piece.count)
@@ -53,7 +57,7 @@ private final class SMBStream: NSObject, AVAssetResourceLoaderDelegate {
         return true
     }
 
-    func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
+    @MainActor func resourceLoader(_ resourceLoader: AVAssetResourceLoader, didCancel request: AVAssetResourceLoadingRequest) {
         reads.removeValue(forKey: ObjectIdentifier(request))?.cancel()
     }
 
@@ -64,7 +68,8 @@ private final class SMBStream: NSObject, AVAssetResourceLoaderDelegate {
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 480, height: 480)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
                 generator.generateCGImagesAsynchronously(forTimes: [NSValue(time: .zero)]) {
                     [generator] _, image, _, _, error in
                     _ = generator
@@ -90,28 +95,20 @@ private func photoImage(_ folder: SMBFolder, _ item: SMBEntry, pixels: Int) asyn
         return UIImage(cgImage: cg)
     }
     // 先尝试 JPEG 的 EXIF 内嵌缩略图。未命中时只读余下部分，不重复下载文件头。
-    var data = Data()
-    if pixels <= 480, item.size > 512 * 1024, ["jpg", "jpeg"].contains(item.ext) {
-        data = try await folder.read(item, range: 0..<131072)
+    var prefix = Data()
+    if pixels <= 480, item.mayHaveEmbeddedPhoto {
+        prefix = try await folder.read(item, range: 0..<131072)
         try Task.checkCancellation()
-        if let image = decode(data, embedded: true) { return image }
+        if let image = decode(prefix, embedded: true) { return image }
     }
-    guard item.size > 0 else { throw SMBError.unreadable }
-    guard item.size <= 64 * 1024 * 1024 else { throw SMBError.tooLarge }
-    if data.isEmpty {
-        data = try await folder.read(item, range: 0..<item.size)
-    } else {
-        let tail = try await folder.read(item, range: Int64(data.count)..<item.size)
-        try Task.checkCancellation()
-        data.append(tail)
-    }
+    let data = try await folder.photoData(item, prefix: prefix)
     try Task.checkCancellation()
     guard let image = decode(data, embedded: false) else { throw SMBError.unreadable }
     return image
 }
 
 // 内存只属于当前浏览会话。空封面也有记录，避免重复枚举没有照片的目录。
-final class SMBThumbnail {
+final class SMBThumbnail: Sendable {
     let key: String
     let image: UIImage?
     init(_ key: String, _ image: UIImage?) {
@@ -120,7 +117,8 @@ final class SMBThumbnail {
     }
 }
 
-final class SMBThumbnailMemory {
+// 唯一的可变状态由支持并发访问的 NSCache 管理。
+final class SMBThumbnailMemory: @unchecked Sendable {
     let session = UUID().uuidString
     private let images = NSCache<NSString, SMBThumbnail>()
 
@@ -149,9 +147,15 @@ extension SMBFolder {
 
 actor SMBThumbnails {
     static let shared = SMBThumbnails()
+    typealias Loader = @Sendable (SMBFolder, SMBEntry, String, URL) async -> SMBThumbnail?
+    private let load: Loader
     private static let noMedia = Data("no-photo-video-or-pdf".utf8)
     private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("SMBThumbnails", isDirectory: true)
+
+    init(load: @escaping Loader = { await SMBThumbnails.generate($0, $1, key: $2, in: $3) }) {
+        self.load = load
+    }
 
     private final class Request {
         let folder: SMBFolder
@@ -169,6 +173,7 @@ actor SMBThumbnails {
 
     private var requests: [String: Request] = [:]
     private var pending: [String] = []
+    private var refreshing: [String: Task<Void, Never>] = [:]
     private var active = 0
     private var writes = 0
     private var generation = 0
@@ -202,17 +207,15 @@ actor SMBThumbnails {
     }
 
     func image(_ folder: SMBFolder, _ item: SMBEntry, key: String) async -> SMBThumbnail? {
-        guard !Task.isCancelled else { return nil }
-        if let hit = folder.thumbnails.get(key) { return hit }
-        let id = folder.thumbnails.session + key
-        if requests[id] == nil {
-            if let value = await Self.local(folder, key, in: cacheDirectory(folder.identity)) {
-                folder.thumbnails.insert(value)
-                return value
-            }
-            if let hit = folder.thumbnails.get(key) { return hit }
+        let session = folder.thumbnails.session
+        if item.directory, let cleanup = refreshing[session] {
+            let stamp = generation
+            await cleanup.value
+            guard stamp == generation else { return nil }
         }
         guard !Task.isCancelled else { return nil }
+        if let hit = folder.thumbnails.get(key) { return hit }
+        let id = session + key
         let waiter = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -222,13 +225,40 @@ actor SMBThumbnails {
                     let request = Request(folder, item, key)
                     request.waiters[waiter] = continuation
                     requests[id] = request
-                    pending.append(id)
-                    startNext()
+                    enqueue(id, request)
                 }
             }
         } onCancel: {
             Task { await self.cancel(id, waiter) }
         }
+    }
+
+    // 先登记请求再查磁盘，使并发请求共享解码，也能在刷新或忘记连接时丢弃旧结果。
+    private func enqueue(_ id: String, _ request: Request) {
+        guard request.folder.cache else {
+            pending.append(id)
+            startNext()
+            return
+        }
+        request.work = Task {
+            let location = cacheDirectory(request.folder.identity)
+            let value = await Self.local(request.folder, request.key, in: location)
+            guard requests[id] === request else { return }
+            request.work = nil
+            if value != nil || request.waiters.isEmpty {
+                complete(id, request, value)
+            } else {
+                pending.append(id)
+                startNext()
+            }
+        }
+    }
+
+    private func complete(_ id: String, _ request: Request, _ value: SMBThumbnail?) {
+        requests[id] = nil
+        if let value { request.folder.thumbnails.insert(value) }
+        for waiter in request.waiters.values { waiter.resume(returning: value) }
+        request.waiters.removeAll()
     }
 
     private func cancel(_ id: String, _ waiter: UUID) {
@@ -255,13 +285,11 @@ actor SMBThumbnails {
             guard let request = requests[id] else { continue }
             active += 1
             request.work = Task {
-                let value = await Self.generate(request, in: cacheDirectory(request.folder.identity))
+                let value = await load(request.folder, request.item, request.key, cacheDirectory(request.folder.identity))
                 active -= 1
                 startNext()
                 guard requests[id] === request else { return }
-                if let value { request.folder.thumbnails.insert(value) }
-                for waiter in request.waiters.values { waiter.resume(returning: value) }
-                requests[id] = nil
+                complete(id, request, value)
                 if let value, request.folder.cache {
                     let stamp = generation
                     let data = await Self.encoded(value, item: request.item)
@@ -272,7 +300,7 @@ actor SMBThumbnails {
     }
 
     // 照片优先，其次视频，只有文档时用 PDF 首页。每类最多保留最新四项。
-    private static func coverCandidates(_ entries: [SMBEntry]) -> [SMBEntry] {
+    static func coverCandidates(_ entries: [SMBEntry]) -> [SMBEntry] {
         var photos: [SMBEntry] = [], movies: [SMBEntry] = [], documents: [SMBEntry] = []
         func add(_ entry: SMBEntry, to candidates: inout [SMBEntry]) {
             if candidates.count == 4, !SMBEntry.newestFirst(entry, candidates[3]) { return }
@@ -280,17 +308,20 @@ actor SMBThumbnails {
             candidates.insert(entry, at: index)
             if candidates.count > 4 { candidates.removeLast() }
         }
-        for entry in entries {
-            if entry.photo { add(entry, to: &photos) }
-            else if photos.isEmpty && entry.movie { add(entry, to: &movies) }
+        for entry in entries where entry.size > 0 {
+            // 空占位或超过解码上限的原图不能挤掉真正能显示的封面。
+            if entry.photo {
+                if entry.size <= SMBPreviewTransfer.maxPhotoSize || entry.mayHaveEmbeddedPhoto {
+                    add(entry, to: &photos)
+                }
+            } else if photos.isEmpty && entry.movie { add(entry, to: &movies) }
             else if photos.isEmpty && movies.isEmpty && entry.ext == "pdf" { add(entry, to: &documents) }
         }
         if !photos.isEmpty { return photos }
         return movies.isEmpty ? documents : movies
     }
 
-    private static func generate(_ request: Request, in location: URL) async -> SMBThumbnail? {
-        let folder = request.folder, item = request.item, key = request.key
+    private static func generate(_ folder: SMBFolder, _ item: SMBEntry, key: String, in location: URL) async -> SMBThumbnail? {
         guard !Task.isCancelled else { return nil }
         if let hit = folder.thumbnails.get(key) { return hit }
         if item.directory {
@@ -299,15 +330,21 @@ actor SMBThumbnails {
             guard let entries = try? await child.list(alreadyConnected: !folder.share.isEmpty) else { return nil }
             guard !Task.isCancelled else { return nil }
             let candidates = coverCandidates(entries)
-            if candidates.isEmpty { return SMBThumbnail(key, nil) }
+            if candidates.isEmpty {
+                // 占位文件可能还在同步，目录修改时间未必会在内容到齐后更新。
+                if entries.contains(where: { !$0.directory && $0.visibleByDefault }) { return nil }
+                return SMBThumbnail(key, nil)
+            }
             for entry in candidates {
                 guard !Task.isCancelled else { return nil }
                 let childKey = child.thumbnailKey(entry)
                 if let cached = await local(child, childKey, in: location), let image = cached.image {
+                    guard !Task.isCancelled else { return nil }
                     child.thumbnails.insert(cached)
                     return SMBThumbnail(key, image)
                 }
                 if let image = await mediaImage(child, entry) {
+                    guard !Task.isCancelled else { return nil }
                     child.thumbnails.insert(SMBThumbnail(childKey, image))
                     return SMBThumbnail(key, image)
                 }
@@ -366,8 +403,16 @@ actor SMBThumbnails {
 
     // 原地覆盖图片时，父目录修改时间可能不变。菜单刷新时重新选取封面。
     func refreshCovers(_ folder: SMBFolder, _ entries: [SMBEntry]) async {
+        // 老的目录枚举、解码和磁盘写入不能在刷新完成后把旧封面放回来。
+        invalidate { request in
+            request.item.directory && request.folder.thumbnails === folder.thumbnails
+                && request.folder.share == folder.share && request.folder.path == folder.path
+        }
         let directory = cacheDirectory(folder.identity)
-        await Task.detached(priority: .userInitiated) {
+        let session = folder.thumbnails.session
+        let previous = refreshing[session]
+        let cleanup = Task.detached(priority: .userInitiated) {
+            await previous?.value
             for item in entries where item.directory {
                 let key = folder.thumbnailKey(item)
                 folder.thumbnails.remove(key)
@@ -375,18 +420,74 @@ actor SMBThumbnails {
                     try? FileManager.default.removeItem(at: directory.appendingPathComponent(Self.digest(key)))
                 }
             }
-        }.value
+        }
+        refreshing[session] = cleanup
+        await cleanup.value
+        if refreshing[session] == cleanup { refreshing[session] = nil }
+    }
+
+    private func invalidate(_ matches: (Request) -> Bool) {
+        generation += 1
+        for (key, request) in requests where matches(request) {
+            request.work?.cancel()
+            complete(key, request, nil)
+        }
+        pending.removeAll { requests[$0] == nil }
     }
 
     func clear(_ id: String) {
-        generation += 1
-        for (key, request) in requests where request.folder.identity == id {
-            requests[key] = nil
-            request.work?.cancel()
-            for waiter in request.waiters.values { waiter.resume(returning: nil) }
-        }
-        pending.removeAll { requests[$0] == nil }
+        invalidate { $0.folder.identity == id }
         try? FileManager.default.removeItem(at: cacheDirectory(id))
+    }
+}
+
+// 临时文件与本次预览同寿命。下载失败、取消或 PDF 解析失败都会清理已写入的部分。
+final class SMBPreviewDocument {
+    let url: URL
+    let pdf: PDFDocument?
+    private let directory: URL
+
+    init(_ item: SMBEntry, download: (URL) async throws -> Void) async throws {
+        try Task.checkCancellation()
+        guard !item.directory, !item.name.isEmpty, item.name != ".", item.name != "..",
+              !item.name.contains("/"), !item.name.contains("\0") else { throw SMBError.unreadable }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let file = dir.appendingPathComponent(item.name)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        do {
+            try await download(file)
+            try Task.checkCancellation()
+            if item.ext == "pdf" {
+                guard let document = PDFDocument(url: file), document.isLocked || document.pageCount > 0 else {
+                    throw SMBError.invalidPDF
+                }
+                pdf = document
+            } else {
+                pdf = nil
+            }
+            try Task.checkCancellation()
+            directory = dir
+            url = file
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
+    }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
+}
+
+private struct SMBPreviewFailure {
+    let text: String
+    var retry = true
+
+    static func opening(_ error: Error) -> Self {
+        switch error {
+        case SMBError.tooLarge, SMBError.invalidPDF, SMBError.access:
+            return Self(text: error.localizedDescription, retry: false)
+        default:
+            return Self(text: error.localizedDescription)
+        }
     }
 }
 
@@ -402,18 +503,18 @@ struct SMBPreview: View {
     @State private var zoomedPages: Set<Int> = []
     @State private var stream: SMBStream?
     @State private var player: AVPlayer?
-    @State private var localURL: URL?
-    @State private var pdf: PDFDocument?
+    @State private var document: SMBPreviewDocument?
+    @State private var attempt = 0
     @State private var pdfControls = false
     @AppStorage("smb.pdf.dark") private var pdfDark = false
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var failure: String?
+    @State private var failure: SMBPreviewFailure?
 
     init(folder: SMBFolder, item: SMBEntry, visible: [SMBEntry]) {
         self.folder = folder
         self.item = item
-        siblings = item.movie ? visible.filter(\.movie) : visible.filter(\.photo)
+        siblings = item.movie ? visible.filter(\.movie) : (item.photo ? visible.filter(\.photo) : [])
         _page = State(initialValue: siblings.firstIndex { $0.id == item.id } ?? 0)
     }
 
@@ -421,10 +522,9 @@ struct SMBPreview: View {
         ZStack {
             if let failure {
                 VStack(spacing: 18) {
-                    Text(failure).multilineTextAlignment(.center)
-                    if item.movie {
-                        Button("重试") { play(currentMovie) }.buttonStyle(.bordered)
-                    }
+                    Text(failure.text).multilineTextAlignment(.center)
+                    if failure.retry { Button("重试") { attempt += 1 }.buttonStyle(.bordered) }
+                    if item.ext != "pdf" { Button("返回文件列表") { dismiss() } }
                 }.padding()
             } else if item.photo {
                 TabView(selection: $page) {
@@ -435,7 +535,7 @@ struct SMBPreview: View {
                         }.tag(index)
                     }
                 }.tabViewStyle(.page(indexDisplayMode: .never)).ignoresSafeArea()
-            } else if let player {
+            } else if let player, let playingItem = player.currentItem {
                 Group {
                     if item.movie {
                         SMBMoviePlayer(player: player, entry: currentMovie, folder: folder,
@@ -443,23 +543,26 @@ struct SMBPreview: View {
                                        orientation: orientation, speed: $speed, step: stepMovie) { dismiss() }
                     } else { VideoPlayer(player: player) }
                 }
-                    .onReceive(player.publisher(for: \.currentItem?.status)) { status in
-                        if self.player === player, status == .failed { failure = player.currentItem?.error?.localizedDescription ?? "无法播放这个格式。" }
+                    .onReceive(playingItem.publisher(for: \.status).receive(on: DispatchQueue.main)) { status in
+                        guard self.player === player, playingItem === player.currentItem, status == .failed else { return }
+                        failure = SMBPreviewFailure(text: playingItem.error?.localizedDescription ?? "无法播放这个格式。")
+                        stopPlayback()
                     }
                     .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemFailedToPlayToEndTime,
-                                                                    object: player.currentItem)) { _ in
-                        guard self.player === player else { return }
-                        failure = "播放中断，请检查网络后重新打开。"
+                                                                    object: playingItem).receive(on: DispatchQueue.main)) { _ in
+                        guard self.player === player, playingItem === player.currentItem else { return }
+                        failure = SMBPreviewFailure(text: "播放中断，请检查网络后重试。")
+                        stopPlayback()
                     }
                     .id(ObjectIdentifier(player))
-            } else if let pdf {
-                SMBPDFView(document: pdf) { pdfControls.toggle() }
+            } else if let document, document.pdf != nil {
+                SMBPDFView(file: document) { pdfControls.toggle() }
                     // 以 0.5 为中心反转 RGB，再转回色相。保持同一个 PDFView 的页码和缩放。
                     .contrast(pdfDark ? -1 : 1)
                     .hueRotation(.degrees(pdfDark ? 180 : 0))
                     .ignoresSafeArea()
-            } else if let localURL {
-                SMBQuickLook(url: localURL)
+            } else if let document {
+                SMBQuickLook(file: document)
             } else {
                 ProgressView("正在打开…")
             }
@@ -468,7 +571,7 @@ struct SMBPreview: View {
         .statusBar(hidden: true)
         .contentShape(Rectangle())
         .simultaneousGesture(DragGesture(minimumDistance: 18).onEnded { drag in
-            if item.movie {
+            if item.movie && (player != nil || failure != nil) {
                 if failure != nil {
                     finishMovieDrag(drag.translation, step: stepMovie) { dismiss() }
                 }
@@ -481,10 +584,10 @@ struct SMBPreview: View {
                 return
             }
             guard dy > 85, dy > abs(dx) * 1.5 else { return }
-            if localURL == nil || drag.startLocation.y < 80 { dismiss() }
+            if document == nil || drag.startLocation.y < 80 { dismiss() }
         })
         .overlay(alignment: .top) {
-            if item.ext == "pdf" && (pdf == nil || pdfControls || voiceOver) {
+            if item.ext == "pdf" && (document == nil || pdfControls || voiceOver) {
                 HStack {
                     Button { dismiss() } label: {
                         Image(systemName: "chevron.backward").frame(width: 44, height: 44)
@@ -493,7 +596,7 @@ struct SMBPreview: View {
                     .accessibilityLabel("返回文件列表")
                     .accessibilityIdentifier("smb.pdf.back")
                     Spacer()
-                    if pdf != nil {
+                    if document != nil {
                         Button { pdfDark.toggle() } label: {
                             Image(systemName: pdfDark ? "sun.max.fill" : "moon.fill")
                                 .frame(width: 44, height: 44)
@@ -511,21 +614,11 @@ struct SMBPreview: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: pdfControls)
         .accessibilityAction(.escape) { dismiss() }
         .preferredColorScheme(.dark).foregroundColor(.white)
-        .task {
-            if item.photo { return }
-            if item.movie || item.sound {
-                play(item)
-            } else {
-                await openDocument()
-            }
-        }
+        .task(id: attempt) { await open() }
         .onDisappear {
             orientation.restore()
-            player?.pause()
-            player?.replaceCurrentItem(with: nil)
-            if let player { library.player.finishVideo(player) }
-            stream = nil
-            if let localURL { try? FileManager.default.removeItem(at: localURL.deletingLastPathComponent()) }
+            stopPlayback()
+            document = nil
         }
     }
 
@@ -554,30 +647,36 @@ struct SMBPreview: View {
         if speed == 1 { next.play() } else { next.playImmediately(atRate: speed) }
     }
 
-    private func openDocument() async {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let url = dir.appendingPathComponent(item.name)
+    private func stopPlayback() {
+        guard let previous = player else { return }
+        player = nil
+        previous.pause()
+        previous.replaceCurrentItem(with: nil)
+        library.player.finishVideo(previous)
+        stream = nil
+    }
+
+    private func open() async {
+        guard !item.photo, !Task.isCancelled else { return }
+        failure = nil
         do {
-            guard item.size < 128 * 1024 * 1024 else { throw SMBError.tooLarge }
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try await folder.download(item, to: url)
+            if attempt > 0 { try await folder.reconnect() }
             try Task.checkCancellation()
-            if item.ext == "pdf" {
-                guard let document = PDFDocument(url: url), document.isLocked || document.pageCount > 0 else {
-                    try? FileManager.default.removeItem(at: dir)
-                    failure = "无法打开这个 PDF 文件。"
-                    return
-                }
-                pdf = document
-            } else if !QLPreviewController.canPreview(url as NSURL) {
-                try? FileManager.default.removeItem(at: dir)
-                failure = "系统暂不支持预览这个格式。"
+            if item.movie || item.sound {
+                play(item.movie ? currentMovie : item)
                 return
             }
-            localURL = url
+            let opened = try await SMBPreviewDocument(item) { @Sendable [folder] url in
+                try await folder.download(item, to: url)
+            }
+            try Task.checkCancellation()
+            if opened.pdf == nil && !QLPreviewController.canPreview(opened.url as NSURL) {
+                failure = SMBPreviewFailure(text: "系统暂不支持预览这个格式。", retry: false)
+                return
+            }
+            document = opened
         } catch {
-            try? FileManager.default.removeItem(at: dir)
-            failure = error.localizedDescription
+            if !Task.isCancelled { failure = .opening(error) }
         }
     }
 }
@@ -685,8 +784,8 @@ private struct SMBMoviePlayer: View {
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.27), value: orientation.manualLandscape)
         }
         .modifier(MovieSystemOverlays(controls: controls))
-        .onReceive(player.publisher(for: \.rate)) { playing = $0 != 0 }
-        .onReceive(player.publisher(for: \.timeControlStatus)) { status in
+        .onReceive(player.publisher(for: \.rate).receive(on: DispatchQueue.main)) { playing = $0 != 0 }
+        .onReceive(player.publisher(for: \.timeControlStatus).receive(on: DispatchQueue.main)) { status in
             waiting = status == .waitingToPlayAtSpecifiedRate
         }
         .task(id: waiting) {
@@ -965,8 +1064,8 @@ private struct VideoCanvas: UIViewRepresentable {
             video.player = player
             ready = video.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
                 guard layer.isReadyForDisplay else { return }
-                DispatchQueue.main.async {
-                    guard let self, self.video.isReadyForDisplay else { return }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.video.player != nil, self.video.isReadyForDisplay else { return }
                     self.ready = nil
                     self.setNeedsLayout()
                     UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.14) {
@@ -1153,7 +1252,8 @@ private struct SMBPhoto: View {
     let item: SMBEntry
     let zoomChanged: (Bool) -> Void
     @State private var image: UIImage?
-    @State private var failure: String?
+    @Environment(\.dismiss) private var dismiss
+    @State private var failure: SMBPreviewFailure?
     @State private var attempt = 0
 
     var body: some View {
@@ -1162,8 +1262,9 @@ private struct SMBPhoto: View {
             if let preview { ZoomPhoto(image: preview, zoomChanged: zoomChanged) }
             if let failure {
                 VStack(spacing: 12) {
-                    Text(failure).multilineTextAlignment(.center)
-                    Button("重试") { attempt += 1 }.buttonStyle(.bordered)
+                    Text(failure.text).multilineTextAlignment(.center)
+                    if failure.retry { Button("重试") { attempt += 1 }.buttonStyle(.bordered) }
+                    else { Button("返回文件列表") { dismiss() }.buttonStyle(.bordered) }
                 }
                 .padding().background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
                 .padding()
@@ -1173,11 +1274,12 @@ private struct SMBPhoto: View {
             guard image == nil else { return }
             failure = nil
             do {
+                if attempt > 0 { try await folder.reconnect() }
                 let decoded = try await photoImage(folder, item, pixels: 3840)
                 try Task.checkCancellation()
                 image = decoded
             } catch {
-                if !Task.isCancelled { failure = error.localizedDescription }
+                if !Task.isCancelled { failure = .opening(error) }
             }
         }
         .onDisappear { image = nil }
@@ -1366,7 +1468,8 @@ private final class PDFCoverSource: @unchecked Sendable {
         return copied
     }
 
-    private final class ReadResult {
+    // 只写一次，读取方等待 ready 后才访问 data。
+    private final class ReadResult: @unchecked Sendable {
         let ready = DispatchSemaphore(value: 0)
         var data: Data?
     }
@@ -1409,12 +1512,16 @@ private final class PDFCoverSource: @unchecked Sendable {
 }
 
 private struct SMBPDFView: UIViewRepresentable {
-    let document: PDFDocument
+    let file: SMBPreviewDocument
     let toggleControls: () -> Void
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let file: SMBPreviewDocument
         let toggle: () -> Void
-        init(toggle: @escaping () -> Void) { self.toggle = toggle }
+        init(file: SMBPreviewDocument, toggle: @escaping () -> Void) {
+            self.file = file
+            self.toggle = toggle
+        }
         @objc func tapped() { toggle() }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -1426,7 +1533,7 @@ private struct SMBPDFView: UIViewRepresentable {
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(toggle: toggleControls) }
+    func makeCoordinator() -> Coordinator { Coordinator(file: file, toggle: toggleControls) }
 
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -1434,7 +1541,7 @@ private struct SMBPDFView: UIViewRepresentable {
         view.displayDirection = .vertical
         view.backgroundColor = .systemGray5
         view.overrideUserInterfaceStyle = .light
-        view.document = document
+        view.document = file.pdf
         view.autoScales = true
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
         tap.cancelsTouchesInView = false
@@ -1447,16 +1554,16 @@ private struct SMBPDFView: UIViewRepresentable {
 }
 
 private struct SMBQuickLook: UIViewControllerRepresentable {
-    let url: URL
+    let file: SMBPreviewDocument
     class Coordinator: NSObject, QLPreviewControllerDataSource {
-        let url: URL
-        init(_ url: URL) { self.url = url }
+        let file: SMBPreviewDocument
+        init(_ file: SMBPreviewDocument) { self.file = file }
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem {
-            url as NSURL
+            file.url as NSURL
         }
     }
-    func makeCoordinator() -> Coordinator { Coordinator(url) }
+    func makeCoordinator() -> Coordinator { Coordinator(file) }
     func makeUIViewController(context: Context) -> QLPreviewController {
         let controller = QLPreviewController()
         controller.dataSource = context.coordinator

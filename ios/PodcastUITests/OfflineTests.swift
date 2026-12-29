@@ -1,6 +1,30 @@
 import XCTest
 import Network
 
+enum MediaFixture {
+    // AVPlayer 会先请求文件开头的几个字节，再按需读取元数据和媒体区间。
+    static func response(_ media: Data, type: String, request: String) -> Data {
+        var status = "200 OK"
+        var bytes = media.startIndex..<media.endIndex
+        var contentRange = ""
+        let prefix = "range: bytes="
+        if let header = request.lowercased().components(separatedBy: "\r\n").first(where: { $0.hasPrefix(prefix) }) {
+            let parts = header.dropFirst(prefix.count).split(separator: "-", omittingEmptySubsequences: false)
+            guard parts.count == 2, let start = Int(parts[0]), media.indices.contains(start),
+                  let end = parts[1].isEmpty ? media.indices.last : Int(parts[1]), end >= start else {
+                return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(media.count)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            }
+            status = "206 Partial Content"
+            bytes = start..<(min(end, media.count - 1) + 1)
+            contentRange = "Content-Range: bytes \(start)-\(bytes.upperBound - 1)/\(media.count)\r\n"
+        }
+        let header = "HTTP/1.1 \(status)\r\nAccept-Ranges: bytes\r\n\(contentRange)Content-Type: \(type)\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
+        var response = Data(header.utf8)
+        if !request.hasPrefix("HEAD ") { response.append(media[bytes]) }
+        return response
+    }
+}
+
 final class OfflineTests: XCTestCase {
     // 生成单声道静音，避免测试依赖服务或播放真实声音。
     private func wave(seconds: Int) -> Data {
@@ -23,9 +47,9 @@ final class OfflineTests: XCTestCase {
         return data
     }
 
-    private func server(title: String) throws -> NWListener {
+    private func server(title: String, feed: String = "test") throws -> NWListener {
         let catalog = Data("""
-          {"feeds":[{"id":"test","title":"测试节目","episodes":[
+          {"feeds":[{"id":"\(feed)","title":"测试节目","episodes":[
             {"g":"previous","t":"上一集","d":60,"p":1500,"u":"sample.wav"},
             {"g":"\(title)","t":"\(title)","d":60,"p":2000,"u":"sample.wav"},
             {"g":"bad","t":"无效文件","d":90,"p":1000,"u":"bad.mp3"}]}]}
@@ -35,7 +59,7 @@ final class OfflineTests: XCTestCase {
 
     private func server(catalog: Data, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil,
                         history: Data? = nil, cover: Data? = nil,
-                        rangeRetry: XCTestExpectation? = nil) throws -> NWListener {
+                        rangeRetry: XCTestExpectation? = nil, managedCatalog: Data? = nil) throws -> NWListener {
         let listener = try NWListener(using: .tcp)
         let ready = expectation(description: "HTTP server")
         listener.stateUpdateHandler = { if case .ready = $0 { ready.fulfill() } }
@@ -43,6 +67,7 @@ final class OfflineTests: XCTestCase {
         let queue = DispatchQueue(label: "PodcastUITests.HTTP")
         var pendingFailure = unavailableOnce
         var rangeRequests = 0
+        var accepted = false
         let audio = wave(seconds: seconds)
         let remote = "dev-" + UUID().uuidString.prefix(8).lowercased() + ".json"
         let dashboard = Data("""
@@ -56,6 +81,7 @@ final class OfflineTests: XCTestCase {
                 let line = String(decoding: request ?? Data(), as: UTF8.self)
                 let sound = line.hasPrefix("GET /sample.wav ")
                 let artwork = line.hasPrefix("GET /cover.png ")
+                let manage = line.hasPrefix("POST /feeds/api/dashboard ")
                 let status: String
                 let body: Data
                 var rangeHeader = ""
@@ -74,9 +100,18 @@ final class OfflineTests: XCTestCase {
                     body = audio
                 } else {
                     status = "200 OK"
-                    if sound { body = audio }
-                    else if artwork, let cover { body = cover }
-                    else if line.hasPrefix("GET /api/") { body = catalog }
+                    if sound || line.hasPrefix("HEAD /sample.wav ") {
+                        let response = MediaFixture.response(audio, type: "audio/wav", request: line)
+                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                        return
+                    }
+                    if artwork, let cover { body = cover }
+                    else if manage {
+                        accepted = true
+                        body = Data(#"{"accepted":1}"#.utf8)
+                    } else if accepted, let managedCatalog, line.hasPrefix("GET /api/feeds.json?refresh=1 ") {
+                        body = managedCatalog
+                    } else if line.hasPrefix("GET /api/") { body = catalog }
                     else if line.hasPrefix("GET /feeds/api/dashboard ") { body = dashboard }
                     else if let history, line.hasPrefix("GET /sync/ ") {
                         body = Data("""
@@ -87,7 +122,14 @@ final class OfflineTests: XCTestCase {
                 }
                 let mime = sound ? "audio/wav" : artwork ? "image/png" : "application/json"
                 let header = "HTTP/1.1 \(status)\r\n\(rangeHeader)Content-Type: \(mime)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-                connection.send(content: Data(header.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+                let response = Data(header.utf8) + body
+                if manage {
+                    queue.asyncAfter(deadline: .now() + 2) {
+                        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                    }
+                } else {
+                    connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+                }
             }
         }
         listener.start(queue: queue)
@@ -104,7 +146,7 @@ final class OfflineTests: XCTestCase {
 
     @MainActor
     private func launchSeries(downloads: Int = 0, seconds: Int = 60, unavailableOnce: XCTestExpectation? = nil,
-                              rangeRetry: XCTestExpectation? = nil) throws
+                              rangeRetry: XCTestExpectation? = nil, automatic: Bool = false) throws
         -> (app: XCUIApplication, rows: [XCUIElement]) {
         continueAfterFailure = false
         let feed = UUID().uuidString
@@ -120,6 +162,7 @@ final class OfflineTests: XCTestCase {
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
                                "-downloadLatest", downloads == 0 ? "NO" : "YES", "-latestCount", String(max(1, downloads)),
+                               "-automaticDownload", automatic ? "YES" : "NO",
                                "-oldestFirst", "NO", "-hideFinished", downloads == 0 ? "YES" : "NO"]
         launchPodcasts(app)
         let rows = (1...3).map { app.buttons["episode.\(feed)/\($0)"] }
@@ -463,6 +506,51 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
+    func testExpiredPinWaitsForSyncAfterRelaunch() throws {
+        continueAfterFailure = false
+        let feed = UUID().uuidString
+        let id = feed + "/one"
+        let catalog = Data("""
+            {"feeds":[{"id":"\(feed)","title":"离线置顶","episodes":[
+            {"g":"one","t":"重启前已听完","d":60,"u":"sample.wav"}]}]}
+            """.utf8)
+        let old = Date().addingTimeInterval(-4 * 86400).timeIntervalSince1970 * 1000
+        let finished = Data("""
+            {"progress":{"\(id)":{"f":1,"v":1,"c":\(old)}},"pins":{"\(id)":{"on":1,"v":2}}}
+            """.utf8)
+        let reverted = Data("""
+            {"progress":{"\(id)":{"f":0,"p":0,"c":0,"v":3}}}
+            """.utf8)
+        let app = XCUIApplication()
+        let row = app.buttons["episode." + id]
+        func launch(history: Data, days: Int) throws {
+            let listener = try server(catalog: catalog, history: history)
+            addTeardownBlock { listener.cancel() }
+            app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+            app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+                                   "-downloadLatest", "NO", "-hideFinished", "NO", "-unpinDays", String(days)]
+            launchPodcasts(app)
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            app.tabBars.buttons["资料库"].tap()
+            app.buttons["置顶"].tap()
+            XCTAssertTrue(app.navigationBars["置顶"].waitForExistence(timeout: 5))
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+        }
+        try launch(history: finished, days: 0)
+        XCTAssertTrue(row.label.contains("已完播"))
+        app.terminate()
+        // 启用三天期限，但本次同步文件不完整。应保留已知的置顶，等下一次核对。
+        try launch(history: Data("{".utf8), days: 3)
+        XCTAssertTrue(row.label.contains("已完播"))
+        app.terminate()
+        try launch(history: reverted, days: 3)
+        XCTAssertFalse(row.label.contains("已完播"))
+        row.swipeRight()
+        app.buttons["取消置顶"].tap()
+        XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
     func testFavoriteSurvivesUnpinAndRelaunch() throws {
         let (app, rows) = try launchSeries()
         let row = rows[0]
@@ -597,6 +685,29 @@ final class OfflineTests: XCTestCase {
         app.tabBars.buttons["资料库"].tap()
         for row in rows.prefix(2) {
             XCTAssertTrue(row.label.contains("已完播"))
+            row.swipeRight()
+            app.buttons["移除"].tap()
+        }
+    }
+
+    @MainActor
+    func testResumeCurrentEpisodeFromDownloadsSwitchesToOfflineQueue() throws {
+        let (app, rows) = try launchSeries(downloads: 2, seconds: 14)
+        rows[1].tap()
+        let pause = app.buttons["暂停"]
+        XCTAssertTrue(pause.waitForExistence(timeout: 5))
+        pause.tap()
+        app.tabBars.buttons["资料库"].tap()
+        app.buttons["已下载"].tap()
+        XCTAssertTrue(rows[1].waitForExistence(timeout: 5))
+        rows[1].tap()
+        app.tabBars.buttons["播客"].tap()
+        // 在线列表的下一集是第三集（未下载），离线列表下一集是第一集。
+        XCTAssertTrue(app.buttons["展开播放器，第一集"].waitForExistence(timeout: 18))
+        XCTAssertFalse(app.buttons["展开播放器，第三集"].exists)
+        pause.tap()
+        app.tabBars.buttons["资料库"].tap()
+        for row in rows.prefix(2) {
             row.swipeRight()
             app.buttons["移除"].tap()
         }
@@ -1171,6 +1282,57 @@ final class OfflineTests: XCTestCase {
         XCTAssertFalse(app.buttons["重试"].exists)
         app.buttons["移除"].tap()
     }
+
+    @MainActor
+    func testPlayingAnotherEpisodeDoesNotRedownloadManualRemoval() throws {
+        let (app, rows) = try launchSeries(downloads: 1, automatic: true)
+        rows[0].swipeRight()
+        app.buttons["移除"].tap()
+        rows[1].tap()
+        XCTAssertTrue(app.buttons["展开播放器，第二集"].waitForExistence(timeout: 5))
+        let downloaded = NSPredicate(format: "label CONTAINS '已下载'")
+        wait(for: [XCTNSPredicateExpectation(predicate: downloaded, object: rows[1])], timeout: 12)
+        rows[0].tap()
+        XCTAssertTrue(app.buttons["展开播放器，第一集"].waitForExistence(timeout: 5))
+        let repeated = XCTNSPredicateExpectation(predicate: downloaded, object: rows[0])
+        repeated.isInverted = true
+        wait(for: [repeated], timeout: 3)
+        app.buttons["暂停"].tap()
+        rows[1].swipeRight()
+        app.buttons["移除"].tap()
+    }
+
+    @MainActor
+    func testManagementSubmissionRefreshesAfterQuickBack() throws {
+        continueAfterFailure = false
+        let id = UUID().uuidString
+        func catalog(_ name: String) -> Data {
+            Data("""
+            {"feeds":[{"id":"\(id)","title":"管理测试","episodes":[{"g":"\(name)","t":"\(name)","u":"sample.wav"}]}]}
+            """.utf8)
+        }
+        let listener = try server(catalog: catalog("旧单集"), managedCatalog: catalog("新单集"))
+        defer { listener.cancel() }
+        let app = XCUIApplication()
+        app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-downloadLatest", "NO"]
+        launchPodcasts(app)
+        XCTAssertTrue(app.buttons["episode.\(id)/旧单集"].waitForExistence(timeout: 10))
+        app.navigationBars.buttons["筛选与设置"].tap()
+        unifiedSettingsButton(app).tap()
+        let bar = app.navigationBars["设置与管理"]
+        XCTAssertTrue(bar.waitForExistence(timeout: 4))
+        let refresh = app.buttons["抓取全部订阅"]
+        for _ in 0..<5 {
+            if refresh.isHittable { break }
+            app.swipeUp()
+        }
+        refresh.tap()
+        app.buttons["确认"].tap()
+        bar.buttons.firstMatch.tap()
+        XCTAssertTrue(app.buttons["episode.\(id)/新单集"].waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["episode.\(id)/旧单集"].exists)
+    }
     #endif
 
     @MainActor
@@ -1255,17 +1417,20 @@ final class OfflineTests: XCTestCase {
         #else
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        // 上次执行结束时已关闭自动下载并手动移除两集。每次从相同的设置和独立订阅开始。
+        let feed = UUID().uuidString
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN",
+                               "-downloadLatest", "YES", "-automaticDownload", "NO", "-latestCount", "1"]
         let title = "最新单集" + String(UUID().uuidString.prefix(5))
-        let listener = try server(title: title)
+        let listener = try server(title: title, feed: feed)
         defer { listener.cancel() }
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         launchPodcasts(app)
-        let first = app.buttons["episode.test/\(title)"]
+        let first = app.buttons["episode.\(feed)/\(title)"]
         XCTAssertTrue(first.waitForExistence(timeout: 15))
         let ready = NSPredicate(format: "label CONTAINS '已下载'")
         wait(for: [XCTNSPredicateExpectation(predicate: ready, object: first)], timeout: 20)
-        let previous = app.buttons["episode.test/previous"]
+        let previous = app.buttons["episode.\(feed)/previous"]
         XCTAssertFalse(previous.label.contains("下载"))
         first.press(forDuration: 0.8)
         let remove = app.buttons["移除下载"]
@@ -1296,8 +1461,9 @@ final class OfflineTests: XCTestCase {
         app.buttons["最新 2 集"].firstMatch.tap()
         app.navigationBars["设置与管理"].buttons.firstMatch.tap()
         wait(for: [XCTNSPredicateExpectation(predicate: ready, object: previous)], timeout: 20)
-        XCTAssertFalse(app.buttons["episode.test/bad"].label.contains("下载"))
+        XCTAssertFalse(app.buttons["episode.\(feed)/bad"].label.contains("下载"))
         app.terminate()
+        app.launchArguments.removeLast(2) // 重启读取刚设置的最新 2 集
         launchPodcasts(app)
         XCTAssertTrue(first.waitForExistence(timeout: 15))
         let repeated = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label CONTAINS '下载'"), object: first)
@@ -1306,11 +1472,11 @@ final class OfflineTests: XCTestCase {
         app.terminate()
 
         let next = title + "更新"
-        let updated = try server(title: next)
+        let updated = try server(title: next, feed: feed)
         defer { updated.cancel() }
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(updated.port))/"
         launchPodcasts(app)
-        let second = app.buttons["episode.test/\(next)"]
+        let second = app.buttons["episode.\(feed)/\(next)"]
         XCTAssertTrue(second.waitForExistence(timeout: 15))
         wait(for: [XCTNSPredicateExpectation(predicate: ready, object: second)], timeout: 20)
         openSettings()

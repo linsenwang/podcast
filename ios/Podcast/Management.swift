@@ -1,6 +1,7 @@
 import SwiftUI
 
 private struct Dashboard: Decodable, Equatable {
+    struct Receipt: Decodable { let accepted: Int }
     struct Channel: Decodable, Equatable {
         let ID, Title, Provider: String
         let Ready, Total, Pending, Failed: Int
@@ -39,6 +40,7 @@ struct Management: View {
     @State private var confirm: String?
     @State private var filter = ""
     @State private var changed = false
+    @State private var visible = false
     @State private var requestID = 0
     @State private var lastLoaded = Date.distantPast
     private let path = "feeds/api/dashboard"
@@ -107,11 +109,11 @@ struct Management: View {
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
             }
         }
+        .onAppear { visible = true }
         .onDisappear {
-            if changed {
-                changed = false
-                Task { await library.refresh(force: false) }
-            }
+            visible = false
+            requestID += 1
+            if !sending { refreshIfChanged() }
         }
     }
 
@@ -211,19 +213,33 @@ struct Management: View {
     private func send(_ action: String, _ feed: String? = nil) {
         guard !sending else { return }
         sending = true
+        requestID += 1
         result = nil
         Task {
             do {
                 var command = ["Action": action]
                 command["Feed"] = feed
-                _ = try await Server.data(path, body: JSONEncoder().encode(command), method: "POST")
-                changed = true
-                await load()
-                result = "请求已提交，请查看任务状态"
+                let data = try await Server.data(path, body: JSONEncoder().encode(command), method: "POST")
+                if action == "refresh" || action == "retry" {
+                    let receipt = try JSONDecoder().decode(Dashboard.Receipt.self, from: data)
+                    if receipt.accepted > 0 { changed = true }
+                    result = receipt.accepted > 0 ? "请求已提交，请查看任务状态" : "订阅源正在处理或已停用"
+                } else {
+                    result = "请求已提交，请查看任务状态"
+                }
+                if visible { await load() }
             } catch {
                 result = "请求未确认，请检查服务器状态"
             }
             sending = false
+            // 提交后直接返回列表时，等服务器确认再刷新，不重发管理指令。
+            if !visible { refreshIfChanged() }
         }
+    }
+
+    private func refreshIfChanged() {
+        guard changed else { return }
+        changed = false
+        Task { await library.refreshManagedFeeds() }
     }
 }

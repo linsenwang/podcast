@@ -2,158 +2,6 @@ import AVFoundation
 import MediaPlayer
 import MediaToolbox
 import UIKit
-import ImageIO
-import CryptoKit
-
-// 阅读与播客共用磁盘预算。调用方只写入已验证的图片，键中的订阅地址不落盘。
-actor CoverDiskCache {
-    static let shared = CoverDiskCache()
-    private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        .appendingPathComponent("CoverImages", isDirectory: true)
-    private let maxAge: TimeInterval = 7 * 24 * 3600
-    private let maxFileSize = 8 * 1024 * 1024
-    private let capacity = 128 * 1024 * 1024
-    private var writeBudget = 0
-
-    private func file(for key: String) -> URL {
-        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
-        return directory.appendingPathComponent(name)
-    }
-
-    func data(for key: String) -> Data? {
-        guard !Task.isCancelled else { return nil }
-        let url = file(for: key)
-        guard let attributes = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
-        guard let date = attributes.contentModificationDate, date.timeIntervalSinceNow > -maxAge,
-              let size = attributes.fileSize, (1...maxFileSize).contains(size) else {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        return try? Data(contentsOf: url)
-    }
-
-    func store(_ data: Data, for key: String) {
-        guard !Task.isCancelled, (1...maxFileSize).contains(data.count) else { return }
-        do {
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            if writeBudget < data.count { try trim() }
-            guard writeBudget >= data.count else { return }
-            try data.write(to: file(for: key), options: .atomic)
-            writeBudget -= data.count
-        } catch {
-            // 缓存不可用时仍允许正常显示本次解码结果。
-        }
-    }
-
-    // 首次写入或预算耗尽时才扫描。清到容量的 7/8，预留下一批写入空间。
-    private func trim() throws {
-        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
-        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
-        let cutoff = Date().addingTimeInterval(-maxAge)
-        var used = 0
-        var entries: [(url: URL, date: Date, size: Int)] = []
-        for url in files {
-            guard let info = try? url.resourceValues(forKeys: keys), let date = info.contentModificationDate,
-                  let size = info.fileSize, (1...maxFileSize).contains(size), date > cutoff else {
-                try? FileManager.default.removeItem(at: url)
-                continue
-            }
-            used += size
-            entries.append((url, date, size))
-        }
-        let target = capacity * 7 / 8
-        if used > target {
-            for entry in entries.sorted(by: { $0.date < $1.date }) {
-                try FileManager.default.removeItem(at: entry.url)
-                used -= entry.size
-                if used <= target { break }
-            }
-        }
-        writeBudget = capacity - used
-    }
-}
-
-// 列表、播放器前景与背景、锁屏共同订阅同一张解码后的封面。
-// 主线程只管理订阅和同步内存命中，下载与 ImageIO 解码均在后台执行。
-@MainActor
-enum PodcastArtwork {
-    private static let cache: NSCache<NSURL, UIImage> = {
-        let cache = NSCache<NSURL, UIImage>()
-        cache.countLimit = 96
-        cache.totalCostLimit = 48 * 1024 * 1024
-        return cache
-    }()
-
-    private struct Artwork {
-        let image: UIImage
-        let cacheable: Bool
-    }
-    private struct Request {
-        let task: Task<Artwork?, Never>
-        var subscribers = 0
-    }
-    private static var requests: [URL: Request] = [:]
-
-    static func cached(_ url: URL) -> UIImage? {
-        cache.object(forKey: url as NSURL)
-    }
-
-    static func image(for url: URL) async -> UIImage? {
-        guard !Task.isCancelled, ["https", "http"].contains(url.scheme) else { return nil }
-        if let image = cached(url) { return image }
-        let task = requests[url]?.task ?? Task.detached(priority: .utility) { await download(url) }
-        requests[url, default: Request(task: task)].subscribers += 1
-        return await withTaskCancellationHandler {
-            let result = await task.value
-            if requests[url]?.task == task {
-                requests[url] = nil
-                if let result, result.cacheable, let pixels = result.image.cgImage {
-                    cache.setObject(result.image, forKey: url as NSURL, cost: pixels.bytesPerRow * pixels.height)
-                }
-            }
-            return Task.isCancelled ? nil : result?.image
-        } onCancel: {
-            Task { @MainActor in
-                guard requests[url]?.task == task else { return }
-                requests[url]?.subscribers -= 1
-                if requests[url]?.subscribers == 0 {
-                    requests[url] = nil
-                    task.cancel()
-                }
-            }
-        }
-    }
-
-    private nonisolated static func download(_ url: URL) async -> Artwork? {
-        let key = "podcast:" + url.absoluteString
-        if let data = await CoverDiskCache.shared.data(for: key), !Task.isCancelled, let image = decode(data) {
-            return Artwork(image: image, cacheable: true)
-        }
-        guard !Task.isCancelled else { return nil }
-        var request = URLRequest(url: url)
-        request.networkServiceType = .background
-        guard let (data, response) = try? await URLSession.shared.data(for: request),
-              !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let image = decode(data) else { return nil }
-        let cacheable = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") != true
-        if cacheable { await CoverDiskCache.shared.store(data, for: key) }
-        return Artwork(image: image, cacheable: cacheable)
-    }
-
-    private nonisolated static func decode(_ data: Data) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
-        else { return nil }
-        // 服务端通常已提供小图。对直接返回的原图限制长边，避免列表滚动时全尺寸解码。
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1024,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-        return UIImage(cgImage: pixels)
-    }
-}
 
 struct Episode: Codable, Identifiable, Equatable {
     let id: String
@@ -166,7 +14,7 @@ struct Episode: Codable, Identifiable, Equatable {
     let position: Double
 
     var isPlayable: Bool {
-        !id.isEmpty && url.host != nil && ["https", "http"].contains(url.scheme)
+        !id.isEmpty && url.hasWebAddress
     }
 
     func at(_ position: Double) -> Episode {
@@ -290,6 +138,43 @@ private final class PodcastGain {
     }
 }
 
+// 每个回调令牌与注册它的对象一起释放。重置音频服务时尤其要从原 AVPlayer 上移除计时器。
+private final class PlaybackObservers {
+    var time: (player: AVPlayer, token: Any)?
+    var endObservers: [NSObjectProtocol] = []
+    var sessionObservers: [NSObjectProtocol] = []
+    var videoTimeJump: NSObjectProtocol?
+    var remoteTargets: [(MPRemoteCommand, Any)] = []
+
+    func removeTimeObserver() {
+        if let time { time.player.removeTimeObserver(time.token) }
+        time = nil
+    }
+
+    func removeEndObservers() {
+        endObservers.forEach(NotificationCenter.default.removeObserver)
+        endObservers.removeAll()
+    }
+
+    func removeVideoJump() {
+        if let videoTimeJump { NotificationCenter.default.removeObserver(videoTimeJump) }
+        videoTimeJump = nil
+    }
+
+    func removeRemoteTargets() {
+        for (command, target) in remoteTargets { command.removeTarget(target) }
+        remoteTargets.removeAll()
+    }
+
+    deinit {
+        removeTimeObserver()
+        removeEndObservers()
+        removeVideoJump()
+        removeRemoteTargets()
+        sessionObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+}
+
 @MainActor
 final class Playback {
     private struct StoredState: Codable {
@@ -302,22 +187,21 @@ final class Playback {
     private let storageKey = "podcast.native.playback"
     private let volumeKey = "podcast.native.volume"
     private let mixingKey = "podcast.native.mixWithMusic"
-    private let session = AVAudioSession.sharedInstance()
-    private let nowPlaying = MPNowPlayingInfoCenter.default()
+    private let defaults: UserDefaults
+    private let session: AVAudioSession?
+    private let nowPlaying: MPNowPlayingInfoCenter?
     private let gain = PodcastGain()
     private var player = AVPlayer()
     private var stored = StoredState()
     private var itemStatus: NSKeyValueObservation?
     private var itemDuration: NSKeyValueObservation?
     private var timeStatus: NSKeyValueObservation?
-    private var timeObserver: Any?
-    private var endObservers: [NSObjectProtocol] = []
-    private var sessionObservers: [NSObjectProtocol] = []
+    private let observers = PlaybackObservers()
     private weak var activeVideo: AVPlayer?
     private var readerVideo: (title: String, artist: String, rate: Float)?
+    private var videoSeekTarget: (seconds: Double, id: UUID)?
     private var videoObservations: [NSKeyValueObservation] = []
-    private var videoTimeJump: NSObjectProtocol?
-    private var remoteTargets: [(MPRemoteCommand, Any)] = []
+    private var remoteRevision = 0
     private var artworkTask: Task<Void, Never>?
     private var audioMixTask: Task<Void, Never>?
     private var artwork: MPMediaItemArtwork?
@@ -328,9 +212,12 @@ final class Playback {
     private var lastPosition: Double?
     private var interrupted = false
     private var resumeAfterInterruption = false
-    private var rewindOnPlay = false
+    private enum ResumeMode { case normal, rewind, manualSeek }
+    private var resumeMode = ResumeMode.normal
     private var published = false
     private var loadTask: Task<Void, Never>?
+    // 从选定音源到卸载单集一直保留，包括等待重试、尚未创建 AVPlayerItem 的时间。
+    private var activeSource: (url: URL, duration: Double)?
     private var loadRetries = 0
     private var wantsPlayback = false {
         didSet { if !wantsPlayback { loadTask?.cancel() } }
@@ -341,32 +228,43 @@ final class Playback {
     private var playbackError: String?
     private var episode: Episode?
     private var ended = false
+    var metadata: (Episode) -> Episode = { $0 }
     var source: (Episode) -> URL? = { $0.url }
     var onChange: (() -> Void)?
 
-    init() {
-        mixesWithMusic = UserDefaults.standard.bool(forKey: mixingKey)
-        if let savedVolume = UserDefaults.standard.object(forKey: volumeKey) as? NSNumber,
+    init(defaults: UserDefaults = .standard, session: AVAudioSession? = .sharedInstance()) {
+        self.defaults = defaults
+        self.session = session
+        nowPlaying = session == nil ? nil : .default()
+        mixesWithMusic = defaults.bool(forKey: mixingKey)
+        if let savedVolume = defaults.object(forKey: volumeKey) as? NSNumber,
            (0...PodcastGain.maximum(mixing: true)).contains(savedVolume.floatValue) {
             volume = savedVolume.floatValue
         }
         applyVolume()
-        if let data = UserDefaults.standard.data(forKey: storageKey),
+        if let data = defaults.data(forKey: storageKey),
            let state = try? JSONDecoder().decode(StoredState.self, from: data) {
             stored = state
             episode = state.episode
+            lastPosition = episode?.position
             ended = state.ended
         }
         observePlayer()
-        observeSession()
+        if session != nil { observeSession() }
         configureRemoteCommands()
+    }
+
+    deinit {
+        loadTask?.cancel()
+        artworkTask?.cancel()
+        audioMixTask?.cancel()
     }
 
     private var position: Double {
         if let seekTarget { return seekTarget }
         guard player.currentItem != nil else { return episode?.position ?? 0 }
         let seconds = player.currentTime().seconds
-        return seconds.isFinite ? max(0, seconds) : episode?.position ?? 0
+        return seconds.isFinite ? max(0, seconds) : lastPosition ?? episode?.position ?? 0
     }
 
     private var actualDuration: Double? {
@@ -376,8 +274,11 @@ final class Playback {
         return seconds
     }
 
+    // 刷新目录后同一 ID 的地址可能指向新版音频。旧音源仍按开始播放时的时长判断是否完整。
+    private var declaredDuration: Double { activeSource?.duration ?? episode?.duration ?? 0 }
+
     private var duration: Double {
-        let declared = episode?.duration ?? 0
+        let declared = declaredDuration
         if let actualDuration, declared <= 0 || actualDuration >= declared * 0.9 {
             return actualDuration
         }
@@ -405,8 +306,8 @@ final class Playback {
         }
         checkpoint()
         queue = []
-        setSpeed(speed)
         select(episode)
+        setSpeed(speed)
         start(rewind: false)
     }
 
@@ -416,43 +317,70 @@ final class Playback {
         updateRemoteCommands()
     }
 
+    private func resolvedEpisode(_ episode: Episode) -> Episode {
+        let latest = metadata(episode)
+        guard latest.id == episode.id, latest.isPlayable else { return episode }
+        return latest.at(episode.position)
+    }
+
+    // 仅更新单集快照，不替换已经加载的音源或移动播放进度。
+    func refreshMetadata() {
+        if updateMetadata() { changed() }
+    }
+
+    @discardableResult
+    private func updateMetadata() -> Bool {
+        guard let episode else { return false }
+        let latest = resolvedEpisode(episode)
+        guard latest != episode else { return false }
+        self.episode = latest
+        if latest.artwork != episode.artwork {
+            resetArtwork(latest.artwork)
+            if published || player.currentItem?.status == .readyToPlay { fetchArtwork(latest.artwork) }
+        }
+        persist()
+        return true
+    }
+
     // 保留远端地址作为持久身份，每次开播（包括自动连播和冷启动）重新解析本地文件。
     func preferDownload(for id: String) {
-        guard let episode, episode.id == id, player.currentItem != nil,
-              let local = source(episode), local.isFileURL,
-              (player.currentItem?.asset as? AVURLAsset)?.url != local else { return }
-        let at = position
+        guard let episode, episode.id == id, let activeSource,
+              let local = source(episode), local.isFileURL, activeSource.url != local else { return }
         player.pause()
-        detachItem()
-        seekTarget = at
+        detachItem(keepingPosition: true)
+        loadRetries = 0
         if wantsPlayback { connectAndPlay(local) }
-        changed()
+        else { updateMetadata(); changed() }
     }
 
     func downloadRemoved(for id: String) {
-        guard episode?.id == id, let asset = player.currentItem?.asset as? AVURLAsset,
-              asset.url.isFileURL else { return }
-        // 删除时停止使用本地文件，避免偷偷切换到蜂窝网络。下一次播放再解析音源。
-        pause(allowRewind: false)
-        seekTarget = position
-        detachItem()
-        changed()
+        guard episode?.id == id else { return }
+        // 来电可能已卸载尚未就绪的本地文件，删除后不能在通话结束时自动切到网络。
+        resumeAfterInterruption = false
+        if activeSource?.url.isFileURL == true { pause(.downloadRemoved) }
     }
 
     func restorePosition(_ seconds: Double) {
-        guard let episode, !wantsPlayback, player.currentItem == nil, seekTarget == nil else { return }
+        // Library 已比较两端的进度版本。普通暂停保留了旧 AVPlayerItem，下次开播应从新进度重连。
+        // 手动跳转、通话中断和未落盘的本地书签仍优先。
+        guard seconds.isFinite, seconds >= 0, let episode, !wantsPlayback, !interrupted,
+              !resumeAfterInterruption, resumeMode != .manualSeek, stored.bookmarks[episode.id] == nil,
+              player.currentItem == nil || seekTarget == nil else { return }
+        detachItem()
         self.episode = episode.at(seconds)
+        lastPosition = seconds
+        resumeMode = .normal
         ended = false
         persist()
-        onChange?()
+        changed()
     }
 
     func play() {
-        start(rewind: rewindOnPlay)
+        start(rewind: resumeMode == .rewind)
     }
 
     func pause() {
-        pause(allowRewind: true)
+        pause(.user)
     }
 
     func clear() {
@@ -468,14 +396,13 @@ final class Playback {
         artworkTask?.cancel()
         artwork = nil
         episode = nil
-        seekTarget = nil
         queue = []
         ended = false
         published = false
         playbackError = nil
         if activeVideo == nil {
-            nowPlaying.nowPlayingInfo = nil
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            nowPlaying?.nowPlayingInfo = nil
+            try? session?.setActive(false, options: .notifyOthersOnDeactivation)
         }
         persist()
         updateRemoteCommands()
@@ -489,9 +416,10 @@ final class Playback {
 
     func seek(to seconds: Double) {
         guard episode != nil, seconds.isFinite else { return }
-        let target = max(0, duration > 0 ? min(seconds, max(0, duration - 0.5)) : seconds)
+        let length = duration
+        let target = max(0, length > 0 ? min(seconds, max(0, length - 0.5)) : seconds)
         ended = false
-        rewindOnPlay = false
+        resumeMode = .manualSeek
         seekTarget = target
         applySeek()
         checkpoint()
@@ -516,9 +444,25 @@ final class Playback {
 
     private func applyVolume() {
         volume = min(volume, PodcastGain.maximum(mixing: mixesWithMusic))
-        UserDefaults.standard.set(volume, forKey: volumeKey)
+        defaults.set(volume, forKey: volumeKey)
         player.volume = min(volume, 1)
         gain.update(max(volume, 1))
+        prepareBoostIfNeeded()
+    }
+
+    // 普通音量直接交给 AVPlayer。第一次超过 100% 才读取音轨、安装处理回调，
+    // 本集内继续拖动音量时复用同一个 tap，避免反复重建音频链路。
+    private func prepareBoostIfNeeded() {
+        guard volume > 1, audioMixTask == nil, let item = player.currentItem else { return }
+        audioMixTask = Task { [weak self, weak item] in
+            guard !Task.isCancelled, let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
+                  !Task.isCancelled, let self, self.player.currentItem === item else { return }
+            let inputs = tracks.compactMap { self.gain.mixInput(for: $0) }
+            guard !inputs.isEmpty else { return }
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = inputs
+            item.audioMix = mix
+        }
     }
 
     func setMixesWithMusic(_ enabled: Bool) {
@@ -529,7 +473,7 @@ final class Playback {
         }
         if wasPlaying {
             player.pause()
-            try? session.setActive(false, options: enabled ? .notifyOthersOnDeactivation : [])
+            try? session?.setActive(false, options: enabled ? .notifyOthersOnDeactivation : [])
             do {
                 try activateSession(mixing: enabled)
             } catch {
@@ -544,10 +488,10 @@ final class Playback {
                 return
             }
         } else if enabled && !interrupted && activeVideo == nil {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session?.setActive(false, options: .notifyOthersOnDeactivation)
         }
         mixesWithMusic = enabled
-        UserDefaults.standard.set(enabled, forKey: mixingKey)
+        defaults.set(enabled, forKey: mixingKey)
         // 先撤掉额外增益，再恢复播放。低于 100% 的个人音量保持不变。
         applyVolume()
         playbackError = nil
@@ -562,11 +506,11 @@ final class Playback {
         clearVideoObservers()
         activeVideo = video
         removeRemoteCommands()
-        nowPlaying.nowPlayingInfo = nil
+        nowPlaying?.nowPlayingInfo = nil
         video.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         do {
-            try session.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
-            try session.setActive(true)
+            try session?.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
+            try session?.setActive(true)
         } catch { NSLog("无法激活视频音频会话 %@", error.localizedDescription) }
     }
 
@@ -576,8 +520,8 @@ final class Playback {
         prepareVideo(video)
         readerVideo = (title.displayText, artist.displayText, 1)
         configureRemoteCommands()
-        let refresh = { [weak self, weak video] in
-            DispatchQueue.main.async {
+        let refresh: @Sendable () -> Void = { [weak self, weak video] in
+            DispatchQueue.main.async { [weak self, weak video] in
                 guard let self, let video, self.activeVideo === video else { return }
                 self.publishVideo(video)
             }
@@ -588,7 +532,7 @@ final class Playback {
         ]
         if let item = video.currentItem {
             videoObservations.append(item.observe(\.duration, options: [.new]) { _, _ in refresh() })
-            videoTimeJump = NotificationCenter.default.addObserver(
+            observers.videoTimeJump = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemTimeJumped, object: item, queue: .main
             ) { _ in refresh() }
         }
@@ -597,27 +541,27 @@ final class Playback {
 
     private func clearVideoObservers() {
         readerVideo = nil
+        videoSeekTarget = nil
         videoObservations.removeAll()
-        if let videoTimeJump { NotificationCenter.default.removeObserver(videoTimeJump) }
-        videoTimeJump = nil
+        observers.removeVideoJump()
     }
 
     private func publishVideo(_ video: AVPlayer) {
         if video.rate > 0 { readerVideo?.rate = video.rate }
         guard let readerVideo else { return }
-        let time = video.currentTime().seconds
+        let time = videoSeekTarget?.seconds ?? video.currentTime().seconds
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: readerVideo.title,
             MPMediaItemPropertyArtist: readerVideo.artist,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: time.isFinite ? max(0, time) : 0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: readerVideo.rate,
-            MPNowPlayingInfoPropertyPlaybackRate: video.timeControlStatus == .playing ? video.rate : 0
+            MPNowPlayingInfoPropertyPlaybackRate: video.timeControlStatus == .playing && videoSeekTarget == nil ? video.rate : 0
         ]
         if let duration = video.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
-        nowPlaying.nowPlayingInfo = info
+        nowPlaying?.nowPlayingInfo = info
         updateRemoteCommands()
     }
 
@@ -626,9 +570,9 @@ final class Playback {
         clearVideoObservers()
         removeRemoteCommands()
         activeVideo = nil
-        nowPlaying.nowPlayingInfo = nil
+        nowPlaying?.nowPlayingInfo = nil
         if !wantsPlayback {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session?.setActive(false, options: .notifyOthersOnDeactivation)
             try? configurePodcastSession(mixing: mixesWithMusic)
         }
         configureRemoteCommands()
@@ -636,14 +580,14 @@ final class Playback {
     }
 
     private func configurePodcastSession(mixing: Bool) throws {
-        try session.setCategory(.playback, mode: .spokenAudio,
-                                policy: mixing ? .default : .longFormAudio,
-                                options: mixing ? .mixWithOthers : [])
+        try session?.setCategory(.playback, mode: .spokenAudio,
+                                 policy: mixing ? .default : .longFormAudio,
+                                 options: mixing ? .mixWithOthers : [])
     }
 
     private func activateSession(mixing: Bool) throws {
         try configurePodcastSession(mixing: mixing)
-        try session.setActive(true)
+        try session?.setActive(true)
     }
 
     func checkpoint() {
@@ -661,21 +605,27 @@ final class Playback {
         wantsPlayback = false
         player.pause()
         detachItem()
+        let episode = resolvedEpisode(episode)
         self.episode = episode
         ended = false
         playbackError = nil
-        lastPosition = nil
-        rewindOnPlay = false
-        seekTarget = episode.position > 0 ? episode.position : nil
+        resumeMode = .normal
+        // 暂停时的队列选择仅提供初始位置，不能冒充本地跳转覆盖其他设备的新进度。
+        lastPosition = episode.position
         persist()
+        resetArtwork(episode.artwork)
+    }
+
+    private func resetArtwork(_ url: URL?) {
         artworkTask?.cancel()
-        artwork = episode.artwork.flatMap(PodcastArtwork.cached).map { image in
+        artworkTask = nil
+        artwork = url.flatMap(PodcastArtwork.cached).map { image in
             MPMediaItemArtwork(boundsSize: image.size) { _ in image }
         }
     }
 
     private func start(rewind: Bool) {
-        guard let episode, !wantsPlayback else { onChange?(); return }
+        guard episode != nil, !wantsPlayback else { onChange?(); return }
         if let video = activeVideo {
             video.pause()
             finishVideo(video)
@@ -687,7 +637,7 @@ final class Playback {
         } else if rewind {
             seekTarget = max(0, position - 5)
         }
-        rewindOnPlay = false
+        resumeMode = .normal
         do {
             try activateSession(mixing: mixesWithMusic)
         } catch {
@@ -699,11 +649,8 @@ final class Playback {
         loadRetries = 0
         wantsPlayback = true
         if player.currentItem == nil || player.currentItem?.status == .failed {
-            let at = position
-            detachItem()
-            seekTarget = at > 0 ? at : nil
-            connectAndPlay(source(episode))
-            changed()
+            detachItem(keepingPosition: true)
+            connectAndPlay()
             return
         }
         if seekTarget != nil { applySeek() }
@@ -711,14 +658,18 @@ final class Playback {
         changed()
     }
 
-    private func pause(allowRewind: Bool) {
-        if wantsPlayback { rewindOnPlay = allowRewind }
+    private enum PauseReason { case user, interruption, downloadRemoved }
+
+    private func pause(_ reason: PauseReason) {
+        resumeAfterInterruption = wantsPlayback && reason == .interruption
+        guard wantsPlayback || reason == .downloadRemoved else { return }
+        if wantsPlayback, resumeMode != .manualSeek || seekTarget == nil {
+            resumeMode = reason == .user ? .rewind : .normal
+        }
         wantsPlayback = false
-        resumeAfterInterruption = false
         player.pause()
-        if player.currentItem == nil || player.currentItem?.status == .unknown {
-            seekTarget = position
-            detachItem()
+        if reason == .downloadRemoved || player.currentItem?.status != .readyToPlay {
+            detachItem(keepingPosition: true)
         }
         checkpoint()
         changed()
@@ -732,7 +683,7 @@ final class Playback {
         player.pause()
         player.seek(to: CMTime(seconds: clamped, preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.seekRevision == revision, self.player.currentItem === item else { return }
                 guard completed else { self.fail("无法跳到指定位置，点播放重试"); return }
                 self.seekTarget = nil
@@ -745,32 +696,37 @@ final class Playback {
 
     // 只处理启动阶段。暂停、切集或中断时取消等待，避免旧任务重新播放。
     private func retryLoad() {
-        guard wantsPlayback, loadRetries < 2 else {
+        guard wantsPlayback else { return }
+        guard loadRetries < 2 else {
             fail("音频加载失败，点播放重试")
             return
         }
-        let at = position
-        detachItem()
-        seekTarget = at
+        detachItem(keepingPosition: true)
         loadRetries += 1
-        guard let episode else { return }
-        connectAndPlay(source(episode))
+        connectAndPlay()
     }
 
-    private func connectAndPlay(_ source: URL?) {
-        guard let url = source else {
+    private func connectAndPlay(_ preferred: URL? = nil) {
+        guard let selected = episode else { return }
+        let resolvedURL = preferred ?? source(selected)
+        // source 会核对下载文件，若本地文件已丢失，需要改用线上单集的元数据。
+        updateMetadata()
+        guard let episode, let url = resolvedURL else {
             fail("下载文件不可用，请重新下载")
             return
         }
+        activeSource = (url, episode.duration)
         if loadRetries > 0 && !url.isFileURL { warmPodcastRoute() }
         let delay = UInt64(loadRetries) * 500_000_000
         loadTask = Task { [weak self] in
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
             guard !Task.isCancelled, let self, self.wantsPlayback else { return }
+            self.loadTask = nil
             if self.seekTarget == 0 { self.seekTarget = nil }
             self.attachItem(url)
             if self.seekTarget == nil { self.player.playImmediately(atRate: self.speed) }
         }
+        changed()
     }
 
     private func attachItem(_ url: URL) {
@@ -778,21 +734,16 @@ final class Playback {
         if !url.isFileURL { item.preferredForwardBufferDuration = 90 }
         item.audioTimePitchAlgorithm = .timeDomain
         player.replaceCurrentItem(with: item)
+        prepareBoostIfNeeded()
         // 中继上获取音频元数据可能耗时几十秒。只在 AVPlayer 报错后重试，
         // 避免按固定秒数丢弃仍在传输的 Range 请求。
-        audioMixTask = Task { [weak self, weak item] in
-            guard let item, let tracks = try? await item.asset.loadTracks(withMediaType: .audio),
-                  !Task.isCancelled, let self, self.player.currentItem === item else { return }
-            let inputs = tracks.compactMap { self.gain.mixInput(for: $0) }
-            guard !inputs.isEmpty else { return }
-            let mix = AVMutableAudioMix()
-            mix.inputParameters = inputs
-            item.audioMix = mix
-        }
-        itemStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self, self.player.currentItem === item else { return }
-                switch item.status {
+        itemStatus = item.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+            // 枚举状态的 KVO change.newValue 可能为空，应直接读取本次通知对应的状态。
+            let status = item.status
+            guard status != .unknown else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.player.currentItem === item, item.status == status else { return }
+                switch status {
                 case .readyToPlay:
                     self.applySeek()
                     self.fetchArtwork(self.episode?.artwork)
@@ -804,13 +755,13 @@ final class Playback {
             }
         }
         itemDuration = item.observe(\.duration, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
                 guard let self, self.player.currentItem === item else { return }
                 self.changed()
             }
         }
         let center = NotificationCenter.default
-        endObservers = [
+        observers.endObservers = [
             center.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self, self.player.currentItem === item else { return }
@@ -826,24 +777,27 @@ final class Playback {
         ]
     }
 
-    private func detachItem() {
+    private func detachItem(keepingPosition: Bool = false) {
+        // 0 也是有效跳转目标。待播任务尚未挂载时清空它，会回到单集首次载入的位置。
+        seekTarget = keepingPosition ? position : nil
         loadTask?.cancel()
+        loadTask = nil
+        activeSource = nil
         seekRevision += 1
         audioMixTask?.cancel()
         audioMixTask = nil
         itemStatus = nil
         itemDuration = nil
-        endObservers.forEach(NotificationCenter.default.removeObserver)
-        endObservers = []
+        observers.removeEndObservers()
         player.replaceCurrentItem(with: nil)
     }
 
     private func finish() {
-        guard let actualDuration, actualDuration >= (episode?.duration ?? 0) * 0.9 else {
+        guard wantsPlayback, seekTarget == nil else { return }
+        guard let actualDuration, actualDuration >= declaredDuration * 0.9 else {
             fail("音频提前结束，点播放重试")
             return
         }
-        guard seekTarget == nil else { return }
         ended = true
         saveBookmark(finished: true)
         advance()
@@ -866,29 +820,28 @@ final class Playback {
         wantsPlayback = false
         player.pause()
         checkpoint()
-        let at = position
-        detachItem()
-        seekTarget = at > 0 ? at : nil
+        detachItem(keepingPosition: true)
         playbackError = message
-        changed()
         if activeVideo == nil {
-            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? session?.setActive(false, options: .notifyOthersOnDeactivation)
         }
+        changed()
     }
 
     private func observePlayer() {
-        timeObserver = player.addPeriodicTimeObserver(
+        let token = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 1, preferredTimescale: 600), queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, self.player.timeControlStatus == .playing, self.seekTarget == nil else { return }
+                guard let self, self.wantsPlayback, self.player.timeControlStatus == .playing, self.seekTarget == nil else { return }
                 if Date().timeIntervalSince(self.lastCheckpoint) >= 5 { self.checkpoint() }
                 self.onChange?()
             }
         }
-        timeStatus = player.observe(\.timeControlStatus, options: [.new]) { [weak self] _, _ in
-            DispatchQueue.main.async {
-                guard let self else { return }
+        observers.time = (player, token)
+        timeStatus = player.observe(\.timeControlStatus, options: [.new]) { [weak self] player, _ in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.player === player else { return }
                 if self.player.timeControlStatus == .playing { self.published = true }
                 self.changed()
             }
@@ -897,13 +850,14 @@ final class Playback {
 
     private func saveBookmark(finished: Bool = false) {
         guard let episode, player.currentItem != nil || seekTarget != nil else { return }
-        let at = finished ? duration : position
+        let length = duration
+        let at = finished ? length : position
         if !finished, at == lastPosition { return }
         lastPosition = at
         lastCheckpoint = Date()
         stored.revision += 1
-        stored.bookmarks[episode.id] = Bookmark(id: episode.id, position: at, duration: duration,
-                                               finished: finished || (duration > 0 && at / duration >= 0.98),
+        stored.bookmarks[episode.id] = Bookmark(id: episode.id, position: at, duration: length,
+                                               finished: finished || (length > 0 && at / length >= 0.98),
                                                revision: stored.revision)
         persist()
     }
@@ -912,7 +866,7 @@ final class Playback {
         stored.episode = episode?.at(position)
         stored.ended = ended
         if let data = try? JSONEncoder().encode(stored) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            defaults.set(data, forKey: storageKey)
         }
     }
 
@@ -924,17 +878,19 @@ final class Playback {
 
     private func publishNowPlaying() {
         guard activeVideo == nil, published, let episode else { return }
+        let elapsed = position
+        let length = duration
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: episode.title.displayText,
             MPMediaItemPropertyArtist: episode.artist.displayText,
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: min(position, duration > 0 ? duration : position),
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: length > 0 ? min(elapsed, length) : elapsed,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: speed,
             MPNowPlayingInfoPropertyPlaybackRate: player.timeControlStatus == .playing && seekTarget == nil ? speed : 0
         ]
-        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if length > 0 { info[MPMediaItemPropertyPlaybackDuration] = length }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
-        nowPlaying.nowPlayingInfo = info
+        nowPlaying?.nowPlayingInfo = info
     }
 
     private func fetchArtwork(_ url: URL?) {
@@ -949,6 +905,7 @@ final class Playback {
     }
 
     private func configureRemoteCommands() {
+        guard session != nil else { return }
         let commands = MPRemoteCommandCenter.shared()
         let backward: TimeInterval = 10
         let forward: TimeInterval = 30
@@ -975,52 +932,74 @@ final class Playback {
     }
 
     private func removeRemoteCommands() {
-        for (command, target) in remoteTargets { command.removeTarget(target) }
-        remoteTargets.removeAll()
+        remoteRevision += 1
+        observers.removeRemoteTargets()
+    }
+
+    enum VideoSeek { case absolute(TimeInterval), relative(TimeInterval) }
+
+    // 连续耳机指令可能比 AVPlayer 的时钟更新更快。以最新目标累加，旧回调不能清除新目标。
+    func seekVideo(_ video: AVPlayer, _ seek: VideoSeek) {
+        guard activeVideo === video, readerVideo != nil,
+              let duration = video.currentItem?.duration.seconds, duration.isFinite, duration > 0 else { return }
+        let target: Double
+        switch seek {
+        case .absolute(let time): target = time
+        case .relative(let delta): target = (videoSeekTarget?.seconds ?? video.currentTime().seconds) + delta
+        }
+        guard target.isFinite else { return }
+        let seconds = max(0, min(target, duration))
+        let id = UUID()
+        videoSeekTarget = (seconds, id)
+        video.seek(to: CMTime(seconds: seconds, preferredTimescale: 600)) { [weak self, weak video] _ in
+            DispatchQueue.main.async { [weak self, weak video] in
+                guard let self, let video, self.activeVideo === video, self.videoSeekTarget?.id == id else { return }
+                self.videoSeekTarget = nil
+                self.publishVideo(video)
+            }
+        }
+        publishVideo(video)
     }
 
     private func handleVideoCommand(_ event: MPRemoteCommandEvent, video: AVPlayer) {
         guard let readerVideo else { return }
         let commands = MPRemoteCommandCenter.shared()
         let command = event.command
-        let time = video.currentTime().seconds
-        let duration = video.currentItem?.duration.seconds ?? .nan
         if command == commands.pauseCommand ||
             (command == commands.togglePlayPauseCommand && video.timeControlStatus != .paused) {
             video.pause()
         } else if command == commands.playCommand || command == commands.togglePlayPauseCommand {
-            try? session.setActive(true)
-            if duration.isFinite && time >= duration { video.seek(to: .zero) }
-            video.playImmediately(atRate: readerVideo.rate)
-        } else if duration.isFinite && duration > 0 {
-            let target: Double
-            if let change = event as? MPChangePlaybackPositionCommandEvent {
-                target = change.positionTime
-            } else {
-                let backward = command == commands.skipBackwardCommand || command == commands.previousTrackCommand
-                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? (backward ? 10 : 30)
-                target = time + (backward ? -interval : interval)
+            try? session?.setActive(true)
+            let time = videoSeekTarget?.seconds ?? video.currentTime().seconds
+            if let duration = video.currentItem?.duration.seconds, duration.isFinite, time >= duration {
+                seekVideo(video, .absolute(0))
             }
-            guard target.isFinite else { return }
-            video.seek(to: CMTime(seconds: max(0, min(target, duration)), preferredTimescale: 600))
+            video.playImmediately(atRate: readerVideo.rate)
+        } else if let change = event as? MPChangePlaybackPositionCommandEvent {
+            seekVideo(video, .absolute(change.positionTime))
+        } else {
+            let backward = command == commands.skipBackwardCommand || command == commands.previousTrackCommand
+            let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? (backward ? 10 : 30)
+            seekVideo(video, .relative(backward ? -interval : interval))
         }
     }
 
     private func install(_ command: MPRemoteCommand, action: @escaping (Playback, MPRemoteCommandEvent) -> Void) {
         let owner = activeVideo.map(ObjectIdentifier.init)
+        let revision = remoteRevision
         let target = command.addTarget { [weak self] event in
             DispatchQueue.main.async {
-                guard let self, self.activeVideo.map(ObjectIdentifier.init) == owner else { return }
+                guard let self, self.remoteRevision == revision, self.activeVideo.map(ObjectIdentifier.init) == owner else { return }
                 if let video = self.activeVideo { self.handleVideoCommand(event, video: video) }
                 else if self.episode != nil { action(self, event) }
             }
             return .success
         }
-        remoteTargets.append((command, target))
+        observers.remoteTargets.append((command, target))
     }
 
     private func updateRemoteCommands() {
-        guard activeVideo == nil || readerVideo != nil else { return }
+        guard !observers.remoteTargets.isEmpty, activeVideo == nil || readerVideo != nil else { return }
         let commands = MPRemoteCommandCenter.shared()
         let available = activeVideo != nil || episode != nil
         let playing = activeVideo.map { $0.timeControlStatus != .paused } ?? wantsPlayback
@@ -1039,16 +1018,18 @@ final class Playback {
 
     private func observeSession() {
         let center = NotificationCenter.default
-        sessionObservers = [
+        observers.sessionObservers = [
             center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
-                MainActor.assumeIsolated { self?.handleInterruption(note) }
+                guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+                let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                MainActor.assumeIsolated { self?.handleInterruption(type, options: .init(rawValue: options)) }
             },
             center.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
-                MainActor.assumeIsolated {
-                    guard let self, self.wantsPlayback,
-                          note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
-                    self.pause()
-                }
+                // 中断期间拔掉耳机也要取消自动续播，避免在扬声器上突然播放。
+                guard let reason = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                      reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+                MainActor.assumeIsolated { self?.pause() }
             },
             center.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.resetMediaServices() }
@@ -1057,29 +1038,24 @@ final class Playback {
     }
 
     private func resetMediaServices() {
-        guard episode != nil else { return }
-        fail("系统音频已重置，点播放继续")
-        if let timeObserver { player.removeTimeObserver(timeObserver) }
+        interrupted = false
+        resumeAfterInterruption = false
+        if activeSource != nil { fail("系统音频已重置，点播放继续") }
+        observers.removeTimeObserver()
         timeStatus = nil
         player = AVPlayer()
         applyVolume()
         observePlayer()
     }
 
-    private func handleInterruption(_ note: Notification) {
-        guard let value = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
-              let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+    func handleInterruption(_ type: AVAudioSession.InterruptionType, options: AVAudioSession.InterruptionOptions = []) {
         if type == .began {
             guard !interrupted else { return }
             interrupted = true
-            let wasPlaying = wantsPlayback
-            pause(allowRewind: false)
-            resumeAfterInterruption = wasPlaying
-        } else {
+            pause(.interruption)
+        } else if type == .ended, interrupted {
             interrupted = false
-            let options = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let shouldResume = resumeAfterInterruption &&
-                AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume)
+            let shouldResume = resumeAfterInterruption && options.contains(.shouldResume)
             resumeAfterInterruption = false
             if shouldResume { start(rewind: false) }
         }

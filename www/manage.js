@@ -11,10 +11,16 @@ const paths = {
   queue:'M4 6h16M4 12h13M4 18h9'
 };
 const icon=k=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[k]}"/></svg>`;
-const esc=s=>String(s??'').replace(/[&<>"']/g,x=>'&#'+x.charCodeAt(0)+';');
+const text=(s,fallback='')=>typeof s==='string'?s:fallback;
+const esc=s=>text(s).replace(/[&<>"']/g,x=>'&#'+x.charCodeAt(0)+';');
 const num=n=>n.toLocaleString('zh-CN');
 const size=n=>n>1073741824?(n/1073741824).toFixed(1)+' GiB':(n/1048576).toFixed(1)+' MiB';
-const time=s=>!s||s.startsWith('0001')?'—':new Date(s).toLocaleTimeString('zh-CN',{hour12:false});
+const clock=new Intl.DateTimeFormat('zh-CN',{hour12:false,hour:'2-digit',minute:'2-digit',second:'2-digit'});
+function time(s){
+  if(typeof s!=='string'||s.startsWith('0001'))return '—';
+  const timestamp=Date.parse(s);
+  return Number.isFinite(timestamp)?clock.format(timestamp):'—';
+}
 const colors={checked:'green',unavailable:'orange',download:'blue',normalize:'violet',waiting:'violet',failed:'orange',done:'green'};
 const names={checked:'已检查',unavailable:'抓取失败',download:'下载中',normalize:'均匀化中',waiting:'待均匀化',queued:'待下载',failed:'失败',done:'已完成'};
 const platform={rss:'RSS',youtube:'YouTube',bilibili:'哔哩哔哩'};
@@ -25,10 +31,46 @@ const sourceIcons={
   youtube:'<path fill-rule="evenodd" d="M12 4C2 4 1 4.6 1 12s1 8 11 8 11-.6 11-8S22 4 12 4ZM10 8.5v7l6-3.5z"/>'
 };
 function sourceIcon(provider){
-  if(!Object.hasOwn(sourceIcons,provider))return icon('radio');
+  if(!Object.prototype.hasOwnProperty.call(sourceIcons,provider))return icon('radio');
   return `<svg class="${provider}" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${sourceIcons[provider]}</svg>`;
 }
 const api=new URL('feeds/api/dashboard',document.baseURI);
+
+// 老 WebKit 不一定支持 AbortSignal.timeout。计时覆盖完整的响应正文。
+async function request(options,controller=new AbortController()){
+  const timeout=setTimeout(()=>controller.abort(),12000);
+  try{
+    const response=await fetch(api,{...options,signal:controller.signal});
+    if(!response.ok)throw Error('HTTP '+response.status);
+    if(response.status===206||response.headers.has('Content-Range'))throw Error('响应数据不完整');
+    return await response.json();
+  }finally{clearTimeout(timeout)}
+}
+
+// 先验证整份清单，再替换上次成功的结果。部分服务版本省略空任务、错误明细、大小。
+function dashboard(snapshot){
+  const list=snapshot?.Channels;
+  if(!Array.isArray(list))throw Error('订阅源列表格式有误');
+  const ids=new Set();
+  const count=value=>Number.isFinite(value)&&value>0?value:0;
+  snapshot.Capacity=count(snapshot.Capacity);
+  snapshot.Free=Math.min(snapshot.Capacity,count(snapshot.Free));
+  for(const c of list){
+    if(typeof c?.ID!=='string'||!c.ID.trim()||c.ID==='*'||ids.has(c.ID))throw Error('订阅源编号无效或重复');
+    ids.add(c.ID);
+    for(const field of ['Ready','Total','Pending','Failed','Size'])c[field]=count(c[field]);
+    c.Provider=text(c.Provider,'其他');
+    if(!Array.isArray(c.Errors))c.Errors=[];
+  }
+  for(const group of ['Tasks','Recent']){
+    const jobs=snapshot[group];
+    snapshot[group]=Array.isArray(jobs)?jobs.filter(t=>typeof t?.Stage==='string'):[];
+  }
+  for(const group of [list,snapshot.Tasks,snapshot.Recent]){
+    for(const item of group)item.Title=text(item.Title,text(item.ID)).replace(/·/g,' ');
+  }
+  return snapshot;
+}
 
 export function mount(host,close,current=''){
   const root=host.attachShadow({mode:'open'});
@@ -55,7 +97,7 @@ export function mount(host,close,current=''){
   </main></div>
   <div id="notice" role="status" hidden></div>
   <dialog id="confirm"><h2 id="prompt"></h2><p id="detail"></p><div class="actions"><button id="cancel">取消</button><button id="yes">确认</button></div></dialog>`;
-  let data,channels,tab='active',timer,flash,dead=false,sending=false,sequence=0,changed=false;
+  let data,channels,tab='active',timer,flash,read,post,dead=false,ready=false,changed=false;
   function notify(text){
     clearTimeout(flash);$('notice').textContent=text;$('notice').hidden=false;
     flash=setTimeout(()=>$('notice').hidden=true,3400);
@@ -66,20 +108,26 @@ export function mount(host,close,current=''){
     content.set(id,html);
     $(id).innerHTML=html;
   }
-  const state=id=>data.State[id];
-  const button=(id,label,action='refresh',disabled=false)=>`<button data-action="${action}" data-id="${esc(id)}" ${disabled?'disabled':''}>${label}</button>`;
+  const unknown={};
+  function state(id){
+    const s=data.State?.[id];
+    return typeof s?.Enabled==='boolean'&&typeof s.Busy==='boolean'?s:unknown;
+  }
+  const button=(id,label,action='refresh',disabled=false)=>`<button data-action="${action}" data-id="${esc(id)}" ${!ready||disabled?'disabled':''}>${label}</button>`;
   function render(){
     const list=data.Channels;
-    channels=new Map(list.map(c=>[c.ID,c]));
     const sum=k=>list.reduce((a,c)=>a+c[k],0);
     const enabled=list.filter(c=>state(c.ID).Enabled).length;
-    const tasks=data.Tasks||[],active=tasks.filter(t=>['download','normalize'].includes(t.Stage));
-    const jobs=tasks.filter(t=>!active.includes(t));
+    const active=[],jobs=[];
+    for(const task of data.Tasks){
+      if(task.Stage==='download'||task.Stage==='normalize')active.push(task);
+      else jobs.push(task);
+    }
     const failed=list.filter(c=>c.Failed);
     const working=list.filter(c=>state(c.ID).Busy);
     $('stamp').textContent=`${time(data.Now)} 更新，每 5 秒自动刷新`;
-    $('all').disabled=sending||!enabled;
-    $('pause').disabled=sending;
+    $('all').disabled=!ready||!enabled;
+    $('pause').disabled=!ready||typeof data.Paused!=='boolean';
     const act=data.Paused?'resume':'pause';
     update('pause',icon(act)+(data.Paused?'恢复':'暂停')+'历史补下载');
     const cards=[
@@ -95,17 +143,19 @@ export function mount(host,close,current=''){
     update('disk',total?`<div class="ring" style="background:conic-gradient(var(--blue) ${100*audio/total}%,var(--violet) 0 ${percent}%,var(--line) 0)"><div><b>${percent.toFixed(1)}%</b><small>已使用</small></div></div><div class="grow">${legend('blue','节目音频',audio)}${legend('violet','其他占用',Math.max(0,used-audio))}${legend('muted','可用空间',free)}</div>`:'暂时无法读取磁盘容量');
     const groups={active,queued:jobs,failed,recent:data.Recent||[]};
     update('tabs',Object.entries({active:'进行中',queued:'排队',failed:'失败源',recent:'最近'}).map(([k,label])=>`<button aria-pressed="${tab===k}" data-tab="${k}">${label} ${groups[k].length}</button>`).join(''));
+    const now=Date.parse(text(data.Now));
     const job=t=>{
-      const c=channels.get(t.Feed),s=t.Stage;
-      const seconds=Math.max(0,Math.floor((Date.parse(data.Now)-Date.parse(t.Since))/1000));
-      const age=seconds>=60?Math.floor(seconds/60)+' 分钟':seconds+' 秒';
-      const pct=t.Total>0?Math.min(100,100*t.Bytes/t.Total):null;
-      const detail=tab==='recent'?time(t.Since):age+(t.Bytes?'　'+size(t.Bytes):'');
+      const c=channels.get(t.Feed),s=Object.prototype.hasOwnProperty.call(names,t.Stage)?t.Stage:'other';
+      const seconds=Math.max(0,Math.floor((now-Date.parse(text(t.Since)))/1000));
+      const age=!Number.isFinite(seconds)?'—':seconds>=60?Math.floor(seconds/60)+' 分钟':seconds+' 秒';
+      const bytes=Number.isFinite(t.Bytes)?Math.max(0,t.Bytes):0;
+      const pct=Number.isFinite(t.Total)&&t.Total>0?Math.min(100,100*bytes/t.Total):null;
+      const detail=tab==='recent'?time(t.Since):age+(bytes?'　'+size(bytes):'');
       return `<div class="line" style="--tone:var(--${colors[s]||'muted'})">
-      <span class="mark">${icon(({checked:'done',unavailable:'failed',queued:'clock',waiting:'clock',normalize:'radio'})[s]||s)}</span>
+      <span class="mark">${icon(({checked:'done',unavailable:'failed',queued:'clock',waiting:'clock',normalize:'radio',other:'radio'})[s]||s)}</span>
       <div class="grow"><span class="name" title="${esc(t.Title)}">${esc(t.Title)}</span><span class="sub name">${esc(c?.Title||t.Feed)}　${detail}</span>
       ${pct===null?'':`<div class="track"><i style="width:${pct}%"></i></div>`}</div>
-      <span class="tag">${names[s]}${pct===null?'':' '+Math.floor(pct)+'%'}</span></div>`;
+      <span class="tag">${names[s]||esc(t.Stage)}${pct===null?'':' '+Math.floor(pct)+'%'}</span></div>`;
     };
     const failure=c=>`<div class="line"><div class="grow"><b>${esc(c.Title)}（${c.Failed} 集失败）</b>${c.Errors.map(e=>`<span class="sub name" title="${esc(e)}">${esc(e)}</span>`).join('')}</div>${button(c.ID,state(c.ID).Busy?'处理中':'重试','retry',!state(c.ID).Enabled||state(c.ID).Busy)}</div>`;
     const hint={active:working.length?`${working.length} 个订阅源正在排队或检查更新`:'当前没有下载或均匀化任务',queued:'暂无排队任务',failed:'暂无失败节目',recent:'服务启动后暂无完成记录'};
@@ -115,14 +165,14 @@ export function mount(host,close,current=''){
   function renderRows(){
     if(!data)return;
     const q=$('query').value.trim().toLowerCase(),f=$('filter').value;
-    const list=data.Channels.filter(c=>(!q||(c.Title+' '+c.ID).toLowerCase().includes(q))&&(!f||f===c.Provider||({busy:state(c.ID).Busy,failed:c.Failed,off:!state(c.ID).Enabled})[f]));
+    const list=data.Channels.filter(c=>(!q||(c.Title+' '+c.ID).toLowerCase().includes(q))&&(!f||f===c.Provider||({busy:state(c.ID).Busy,failed:c.Failed,off:state(c.ID).Enabled===false})[f]));
     list.sort((a,b)=>Number(b.ID===current)-Number(a.ID===current)||b.Pending-a.Pending);
     $('matches').textContent=list.length;
     const html=list.map(c=>{
       const s=state(c.ID),selected=current===c.ID;
       const busy=s.Busy,disabled=!s.Enabled;
-      const status=disabled?'已停用':busy?'抓取中':'抓取';
-      const rate=c.Total?100*c.Ready/c.Total:0;
+      const status=s===unknown?'状态未知':disabled?'已停用':busy?'抓取中':'抓取';
+      const rate=c.Total?Math.min(100,100*c.Ready/c.Total):0;
       return `<div class="line${selected?' current':''}"><span class="mark">${sourceIcon(c.Provider)}</span>
       <div class="grow"><span class="name">${esc(c.Title)}</span><span class="sub name">${esc(platform[c.Provider]||c.Provider)}　${esc(c.ID)}${selected?'　当前':''}${c.Failed?`　${c.Failed} 失败`:''}</span><span class="sub narrow">本地 ${c.Ready}　待处理 ${c.Pending}</span></div>
       <div class="count">${c.Ready} / ${c.Total} 集<div class="track" style="margin-top:6px"><i style="width:${rate}%"></i></div></div>
@@ -131,41 +181,63 @@ export function mount(host,close,current=''){
     }).join('');
     update('rows',html||'<div class="empty">没有匹配的订阅源</div>');
   }
-  async function load(){
-    const n=++sequence;
+  function cancelRead(){
     clearTimeout(timer);
+    read?.abort();
+    read=null;
+  }
+  function disableActions(){
+    if(!ready)return;
+    ready=false;
+    render();
+  }
+  async function load(){
+    if(dead||post||read||document.hidden)return;
+    clearTimeout(timer);
+    if(!ready&&data)$('connection').textContent='正在刷新…';
+    const controller=read=new AbortController();
     try{
-      const r=await fetch(api,{cache:'no-store',signal:AbortSignal.timeout(12000)});
-      if(!r.ok)throw Error('HTTP '+r.status);
-      const snapshot=await r.json();
-      if(dead||n!==sequence)return;
-      for(const item of [...snapshot.Channels,...(snapshot.Tasks||[]),...(snapshot.Recent||[])]){
-        if(item.Title)item.Title=item.Title.replaceAll(String.fromCharCode(183),' ');
-      }
-      data=snapshot;
+      const snapshot=await request({cache:'no-store'},controller);
+      if(controller!==read)return;
+      data=dashboard(snapshot);
+      channels=new Map(data.Channels.map(c=>[c.ID,c]));
+      ready=true;
       render();
       $('connection').textContent='已连接';$('connection').style.color='';
       $('problem').hidden=true;
     }catch(e){
-      if(dead||n!==sequence)return;
+      if(controller!==read)return;
+      disableActions();
       $('connection').textContent='连接中断';$('connection').style.color='var(--orange)';
       $('problem').textContent='无法更新管理数据，正在重连。'+e.message;$('problem').hidden=false;
-      $('all').disabled=$('pause').disabled=true;
     }finally{
-      if(!dead&&n===sequence)timer=setTimeout(load,5000);
+      if(controller===read){read=null;timer=setTimeout(load,5000)}
     }
   }
-  async function send(Action,Feed){
-    if(sending||!$('problem').hidden)return;
-    sending=true;
-    try{
-      const r=await fetch(api,{method:'POST',headers:{'Content-Type':'application/json','X-Podcast-Action':'manage'},body:JSON.stringify({Action,Feed}),signal:AbortSignal.timeout(12000)});
-      if(!r.ok)throw Error('HTTP '+r.status);
-      const {accepted}=await r.json();
-      changed=true;
-      notify(Action==='pause'?'已暂停新的历史下载，当前任务将继续':Action==='resume'?'已恢复，后续抓取会继续补下载':accepted?`${accepted} 个订阅源已加入${Action==='retry'?'重试':'抓取'}队列`:'订阅源正在处理或已停用');
-    }catch(e){notify('请求未确认，请检查任务状态。'+e.message)}
-    finally{sending=false;if(!dead)load()}
+  function send(Action,Feed){
+    if(dead||!ready||post)return;
+    if(Action==='pause'||Action==='resume'){
+      if(data.Paused!==(Action==='resume'))return;
+    }else if(Feed==='*'){
+      if($('all').disabled)return;
+    }else{
+      const s=state(Feed);
+      if(!channels.has(Feed)||!s.Enabled||s.Busy)return;
+    }
+    // 停掉旧轮询，直到提交后重新读到服务器状态之前都不能重复提交。
+    cancelRead();
+    disableActions();
+    $('connection').textContent='正在提交…';
+    post=request({method:'POST',headers:{'Content-Type':'application/json','X-Podcast-Action':'manage'},body:JSON.stringify({Action,Feed})})
+      .then(({accepted})=>{
+        if(Action==='refresh'||Action==='retry'){
+          if(!Number.isSafeInteger(accepted)||accepted<0)throw Error('回执格式有误');
+          if(accepted>0)changed=true;
+        }
+        if(!dead)notify(Action==='pause'?'已暂停新的历史下载，当前任务将继续':Action==='resume'?'已恢复，后续抓取会继续补下载':accepted?`${accepted} 个订阅源已加入${Action==='retry'?'重试':'抓取'}队列`:'订阅源正在处理或已停用');
+      })
+      .catch(e=>{if(!dead)notify('请求未确认，请检查任务状态。'+e.message)})
+      .finally(()=>{post=null;load()});
   }
   function confirmAction(title,detail,action,id){
     $('prompt').textContent=title;$('detail').textContent=detail;
@@ -183,6 +255,19 @@ export function mount(host,close,current=''){
     if(b.dataset.action)send(b.dataset.action,b.dataset.id);
   });
   $('back').onclick=close;
+  // 后台听播时不继续轮询。回到前台先读一次，避免按过期状态下发命令。
+  function visibilityChanged(){
+    if(document.hidden){cancelRead();disableActions()}
+    else load();
+  }
+  document.addEventListener('visibilitychange',visibilityChanged);
   load();
-  return ()=>{dead=true;clearTimeout(timer);clearTimeout(flash);return changed};
+  return ()=>{
+    dead=true;
+    document.removeEventListener('visibilitychange',visibilityChanged);
+    cancelRead();
+    clearTimeout(flash);
+    // 已点击提交的动作只等待这一次结果。面板关闭后不再更新界面或启动轮询。
+    return post?post.then(()=>changed):changed;
+  };
 }

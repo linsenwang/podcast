@@ -1,36 +1,63 @@
 import Foundation
 
 struct FreshRSS {
+    typealias Transport = @Sendable (URLRequest) async throws -> (Data, URLResponse)
     let endpoint: URL
     let auth: String
+    private let transport: Transport
 
     private static let state = "user/-/state/com.google/"
     private static let itemPrefix = "tag:google.com,2005:reader/item/"
     private typealias Fields = [(String, String)]
 
-    static func login(endpoint: URL, username: String, password: String) async throws -> String {
-        let client = FreshRSS(endpoint: endpoint, auth: "")
+    init(endpoint: URL, auth: String, transport: @escaping Transport = { try await session.data(for: $0) }) {
+        self.endpoint = endpoint
+        self.auth = auth
+        self.transport = transport
+    }
+
+    static func login(endpoint: URL, username: String, password: String,
+                      transport: @escaping Transport = { try await session.data(for: $0) }) async throws -> String {
+        let client = FreshRSS(endpoint: endpoint, auth: "", transport: transport)
         let data = try await client.request("accounts/ClientLogin", form: [("Email", username), ("Passwd", password)])
         guard let line = String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline)
-            .first(where: { $0.hasPrefix("Auth=") }), line.count > 5 else {
+            .first(where: { $0.hasPrefix("Auth=") }), line.count > 5, !line.contains(where: \.isWhitespace) else {
             throw Failure("FreshRSS 登录失败，请检查服务器地址、用户名和 API 密码。")
         }
         return String(line.dropFirst(5))
+    }
+
+    func authenticated(username: String, password: String) async throws -> FreshRSS {
+        let token = try await Self.login(endpoint: endpoint, username: username, password: password, transport: transport)
+        return FreshRSS(endpoint: endpoint, auth: token, transport: transport)
+    }
+
+    static func feedURL(for id: String) -> URL? {
+        guard id.hasPrefix("feed/"), UInt64(id.dropFirst(5)) != nil else { return nil }
+        return URL(string: "freshrss://account/" + id)
     }
 
     func sync(cached: [ReaderFeed]) async throws -> [ReaderFeed] {
         let list: SubscriptionList = try await json("subscription/list")
         let old = Dictionary(cached.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
         var feeds: [String: ReaderFeed] = [:]
+        var homepages: [String: URL] = [:]
         for sub in list.subscriptions {
-            guard sub.id.hasPrefix("feed/"), UInt64(sub.id.dropFirst(5)) != nil,
-                  let url = URL(string: "freshrss://account/" + sub.id) else { throw Failure.invalidData }
+            try Task.checkCancellation()
+            guard let url = Self.feedURL(for: sub.id) else { throw Failure.invalidData }
             var feed = old[url] ?? ReaderFeed(url: url, title: sub.title, articles: [])
             feed.title = ReaderText.plain(sub.title)
             feed.remoteID = sub.id
             feed.folder = sub.categories?.first?.label
             feed.sourceURL = ReaderSource.webURL(sub.url)
             feed.iconURL = ReaderSource.siteIcon(sub.iconUrl, homepage: sub.htmlUrl) ?? feed.iconURL
+            if let page = ReaderSource.contentBase(ReaderSource.webURL(sub.htmlUrl)) {
+                homepages[sub.id] = page
+                // 旧缓存没有原文链接时，以主页解析相对链接，避免指向订阅代理。
+                for i in feed.articles.indices where feed.articles[i].link == nil && feed.articles[i].contentBase == nil {
+                    feed.articles[i].contentBase = page
+                }
+            }
             feeds[sub.id] = feed
         }
         guard !feeds.isEmpty else { return [] }
@@ -47,6 +74,7 @@ struct FreshRSS {
         // 仅为缺少正文或作者字段的旧缓存补取一次数据，保留已从服务端清理的文章。
         var legacy: [String: (feed: String, index: Int)] = [:]
         for (id, feed) in feeds {
+            try Task.checkCancellation()
             for (index, article) in feed.articles.enumerated() {
                 if article.html == nil || article.authors == nil {
                     legacy[article.guid] = (id, index)
@@ -58,38 +86,65 @@ struct FreshRSS {
         }
 
         let pending = missing.sorted(by: >)
-        for start in stride(from: 0, to: pending.count, by: 50) {
-            let batch = pending[start...].prefix(50)
-            let result: Contents = try await json("stream/items/contents", form: batch.map { ("i", $0) })
-            for item in result.items {
-                let id = item.origin.streamId
-                guard let url = feeds[id]?.url, missing.remove(item.id) != nil else { continue }
-                if feeds[id]?.iconURL == nil, let home = item.origin.htmlUrl {
-                    feeds[id]?.iconURL = ReaderSource.siteIcon(nil, homepage: home)
+        let received = Date()
+        // 首次同步可能有数千篇。最多同时取两批正文，避免串行等待，也限制大响应的内存占用。
+        try await withThrowingTaskGroup(of: Contents.self) { group in
+            var batches = stride(from: 0, to: pending.count, by: 50).makeIterator()
+            for _ in 0..<2 {
+                guard let start = batches.next() else { break }
+                group.addTask { try await contents(pending[start...].prefix(50)) }
+            }
+            while let result = try await group.next() {
+                try Task.checkCancellation()
+                if let start = batches.next() {
+                    group.addTask { try await contents(pending[start...].prefix(50)) }
                 }
-                var article = item.article(feedURL: url, source: feeds[id]?.sourceURL)
-                if let old = legacy[item.id], old.feed == id {
-                    if let received = feeds[id]?.articles[old.index].received { article.received = received }
-                    feeds[id]?.articles[old.index] = article
-                } else {
-                    feeds[id]?.articles.append(article)
+                for item in result.items {
+                    try Task.checkCancellation()
+                    let id = item.origin.streamId
+                    guard let url = feeds[id]?.url, missing.remove(item.id) != nil else { continue }
+                    if feeds[id]?.iconURL == nil, let home = item.origin.htmlUrl {
+                        feeds[id]?.iconURL = ReaderSource.siteIcon(nil, homepage: home)
+                    }
+                    var article = item.article(feedURL: url, source: homepages[id] ?? feeds[id]?.sourceURL)
+                    if let old = legacy[item.id], old.feed == id {
+                        if let received = feeds[id]?.articles[old.index].received { article.received = received }
+                        feeds[id]?.articles[old.index] = article
+                    } else {
+                        article.received = received
+                        feeds[id]?.articles.append(article)
+                    }
                 }
             }
         }
 
-        return feeds.values.map { feed in
+        // 绝大多数刷新只增加少量文章。状态和次序未变时沿用原数组，避免整库复制。
+        return try feeds.values.map { feed in
+            try Task.checkCancellation()
             var result = feed
-            var articles = feed.articles.sorted {
-                $0.sortDate == $1.sortDate ? $0.guid > $1.guid : $0.sortDate > $1.sortDate
+            var ordered = true
+            for (index, article) in feed.articles.enumerated() {
+                if ordered, index > 0, Self.newer(article, feed.articles[index - 1]) { ordered = false }
+                let read = !unread.contains(article.guid)
+                let star = starred.contains(article.guid)
+                if article.isRead != read { result.articles[index].isRead = read }
+                if article.isStarred != star { result.articles[index].isStarred = star }
             }
-            for index in articles.indices {
-                let guid = articles[index].guid
-                articles[index].isRead = !unread.contains(guid)
-                articles[index].isStarred = starred.contains(guid)
+            if !ordered { result.articles.sort(by: Self.newer) }
+            let old = result.articles.dropFirst(200)
+            if old.contains(where: { !required.contains($0.guid) }) {
+                result.articles = Array(result.articles.prefix(200)) + old.filter { required.contains($0.guid) }
             }
-            result.articles = Array(articles.prefix(200)) + articles.dropFirst(200).filter { required.contains($0.guid) }
             return result
         }
+    }
+
+    static func newer(_ a: ReaderArticle, _ b: ReaderArticle) -> Bool {
+        a.sortDate == b.sortDate ? a.guid > b.guid : a.sortDate > b.sortDate
+    }
+
+    private func contents(_ ids: ArraySlice<String>) async throws -> Contents {
+        try await json("stream/items/contents", form: ids.map { ("i", $0) })
     }
 
     private func ids(_ stream: String, unreadOnly: Bool = false, limit: Int? = nil, since: Date? = nil) async throws -> Set<String> {
@@ -184,17 +239,26 @@ struct FreshRSS {
 
             func article(feedURL: URL, source: URL?) -> ReaderArticle {
                 let base = ReaderSource.webURL(origin.htmlUrl) ?? source
-                let link = ReaderSource.webURL(canonical?.first?.href, relativeTo: base)
-                    ?? ReaderSource.webURL(alternate?.first?.href, relativeTo: base)
+                func validLink(_ links: [Link]?) -> URL? {
+                    links?.lazy.compactMap { ReaderSource.webURL($0.href, relativeTo: base) }.first
+                }
+                let link = validLink(canonical) ?? validLink(alternate)
+                let contentBase = link == nil ? ReaderSource.contentBase(base) : nil
                 let attachments = enclosure?.links.compactMap { media in media.href.map { ($0, media.type) } } ?? []
-                let body = ReaderBody(html: content?.content ?? summary?.content, base: link ?? base, enclosures: attachments)
+                let full = content?.content.flatMap { $0.contains(where: { !$0.isWhitespace }) ? $0 : nil }
+                var body = ReaderBody(html: full ?? summary?.content, base: link ?? contentBase, enclosures: attachments)
+                // 正文可能仅有注释或空标签，仍可阅读来源提供的摘要。
+                if full != nil, body.text.isEmpty, body.html.isEmpty, let summary = summary?.content {
+                    body = ReaderBody(html: summary, base: link ?? contentBase, enclosures: attachments)
+                }
                 let heading = ReaderText.plain(title ?? "")
                 let authors = ReaderText.plain(author ?? "").split(separator: ";")
                     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
                 let fallback = body.text.isEmpty ? (link?.host ?? "无标题") : String(body.text.prefix(60))
                 return ReaderArticle(feedURL: feedURL, guid: id, title: heading.isEmpty ? fallback : heading,
                                      text: body.text, link: link, date: published.map { Date(timeIntervalSince1970: $0) },
-                                     html: body.html, thumbnail: body.thumbnail, hasVideo: body.hasVideo, authors: authors)
+                                     html: body.html, thumbnail: body.thumbnail, hasVideo: body.hasVideo, authors: authors,
+                                     contentBase: contentBase)
             }
         }
         let items: [Item]
@@ -222,7 +286,11 @@ struct FreshRSS {
         guard secure, ReaderSource.webURL(endpoint.absoluteString) != nil, endpoint.query == nil, endpoint.fragment == nil,
               var parts = URLComponents(url: endpoint.appendingPathComponent(path), resolvingAgainstBaseURL: false)
         else { throw Failure("请使用有效的 FreshRSS HTTPS 地址。") }
-        if !query.isEmpty { parts.queryItems = query.map { URLQueryItem(name: $0, value: $1) } }
+        if !query.isEmpty {
+            parts.queryItems = query.map { URLQueryItem(name: $0, value: $1) }
+            // URLComponents 保留查询参数中的 +，但 PHP 会把它解析成空格，导致分页游标失效。
+            parts.percentEncodedQuery = parts.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = parts.url else { throw Failure.invalidData }
         var request = URLRequest(url: url)
         if !auth.isEmpty { request.setValue("GoogleLogin auth=" + auth, forHTTPHeaderField: "Authorization") }
@@ -236,14 +304,17 @@ struct FreshRSS {
         }
         let data: Data
         let response: URLResponse
-        do { (data, response) = try await Self.session.data(for: request) }
+        do { (data, response) = try await transport(request) }
         catch {
             try Task.checkCancellation()
             throw Failure("无法连接 FreshRSS，请检查网络和服务器地址。")
         }
+        try Task.checkCancellation()
         guard let http = response as? HTTPURLResponse else { throw Failure.invalidData }
         switch http.statusCode {
-        case 200...299: return data
+        case 200...299:
+            guard !http.isPartialDocument else { throw Failure("FreshRSS 响应不完整，请稍后重试。") }
+            return data
         case 300...399: throw Failure("FreshRSS 尝试跳转至其他服务器，请直接填写最终的 HTTPS 地址。")
         case 401, 403: throw Failure("FreshRSS 认证失败，请检查用户名和 API 密码后重新登录。")
         case 503: throw Failure("FreshRSS 服务不可用，请检查是否已启用 API。")

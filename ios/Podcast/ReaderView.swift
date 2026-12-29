@@ -1,5 +1,4 @@
 import SwiftUI
-import ImageIO
 import UniformTypeIdentifiers
 
 // 首页只有当天文章。订阅管理和历史文章由资料库进入，共用同一个 ReaderStore。
@@ -11,7 +10,7 @@ struct ReaderHome: View {
 
     var body: some View {
         let calendar = Calendar.current
-        let today = store.articles.filter { calendar.isDate($0.sortDate, inSameDayAs: day) }
+        let today = store.articles(on: day, calendar: calendar)
         let unread = today.filter { !$0.isRead }
         let filtering = onlyUnread && !unread.isEmpty
         ReaderResults(store: store, articles: filtering ? unread : today,
@@ -200,6 +199,7 @@ private struct ReaderAccount: View {
     @State private var failure: String?
     @State private var submitting = false
     @State private var confirming = false
+    @State private var renewing = false
 
     var body: some View {
         NavigationView {
@@ -216,16 +216,16 @@ private struct ReaderAccount: View {
                         Text(store.username).foregroundStyle(.secondary)
                     }
                 }
-                if store.connected {
-                    Button("在本机退出登录", role: .destructive) { confirming = true }
-                        .disabled(store.busy).accessibilityIdentifier("reader.logout")
+                if store.connected && !renewing {
+                    Button("重新登录") { renewing = true }
+                        .accessibilityIdentifier("reader.renew")
                 } else {
                     Section {
                         SecureField("API 密码", text: $password)
                             .textContentType(.password).submitLabel(.go).onSubmit(login)
                             .disabled(submitting).accessibilityIdentifier("reader.password")
                     } footer: {
-                        Text("请在 FreshRSS 网页的个人资料中设置 API 密码。")
+                        Text(renewing ? "重新登录会保留本机缓存和未同步的更改。" : "请在 FreshRSS 网页的个人资料中设置 API 密码。")
                     }
                     if let failure { Text(failure).font(.subheadline).foregroundStyle(.red) }
                     if submitting {
@@ -235,18 +235,22 @@ private struct ReaderAccount: View {
                             .accessibilityIdentifier("reader.login")
                     }
                 }
+                if store.connected && !renewing {
+                    Button("在本机退出登录", role: .destructive) { confirming = true }
+                        .disabled(store.busy).accessibilityIdentifier("reader.logout")
+                }
             }
             .navigationTitle("FreshRSS 账号").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(store.connected ? "完成" : "取消") { dismiss() }.disabled(submitting)
+                    Button(store.connected && !renewing ? "完成" : "取消") { dismiss() }.disabled(submitting)
                 }
             }
             .alert("在本机退出 FreshRSS？", isPresented: $confirming) {
                 Button("取消", role: .cancel) {}
                 Button("退出登录", role: .destructive) {
                     store.logout()
-                    dismiss()
+                    if !store.connected { dismiss() }
                 }
             } message: {
                 Text("本机上的 FreshRSS 缓存和未同步更改将被移除。服务器上的订阅会保留。")
@@ -511,10 +515,22 @@ private enum ReaderScope: String, CaseIterable {
     }
 }
 
-extension Array where Element == ReaderArticle {
-    func matching(_ text: String) -> [ReaderArticle] {
-        guard !text.isEmpty else { return self }
-        return filter { $0.title.localizedCaseInsensitiveContains(text) || $0.text.localizedCaseInsensitiveContains(text) }
+// 正文检索在后台扫描不可变快照。只保留命中的位置，已读和星标取自最新列表。
+struct ArticleSearch: Equatable {
+    let text: String
+    let revision: Int
+    var feedURL: URL?
+    var author: String?
+
+    func offsets(in source: [ReaderArticle]) async throws -> [Int] {
+        var result: [Int] = []
+        for (offset, article) in source.enumerated() {
+            try Task.checkCancellation()
+            if article.title.localizedCaseInsensitiveContains(text) || article.text.localizedCaseInsensitiveContains(text) {
+                result.append(offset)
+            }
+        }
+        return result
     }
 }
 
@@ -530,9 +546,8 @@ private struct ReaderTimeline: View {
     var body: some View {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let source = feedURL.map { url in store.feeds.first { $0.url == url }?.articles(by: author) ?? [] } ?? store.articles
-        let matches = scope == .all ? source : source.filter(scope.includes)
-        let articles = (hideRead ? matches.filter { !$0.isRead } : matches).matching(search)
-        ReaderResults(store: store, articles: articles, search: search, showMarkAll: true)
+        ReaderResults(store: store, articles: source, search: search, showMarkAll: true,
+                      starredOnly: scope == .starred, hideRead: hideRead, feedURL: feedURL, author: author)
             .navigationTitle(title).navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "搜索文章")
             .toolbar { ReaderFilter(hideRead: $hideRead, item: "文章") }
@@ -547,15 +562,27 @@ struct ReaderResults: View {
     var podcasts: PodcastSearchSections?
     var showMarkAll = false
     var today = false
+    var starredOnly = false
+    var hideRead = false
+    var feedURL: URL?
+    var author: String?
+    @State private var matches: (query: ArticleSearch, offsets: [Int])?
     @State private var selected: ReaderArticle?
     @State private var selectedSource: (url: URL, author: String?)?
 
     var body: some View {
-        let feeds = Dictionary(uniqueKeysWithValues: store.feeds.map { ($0.url, $0) })
+        let feeds = Dictionary(store.feeds.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        let query = ArticleSearch(text: search, revision: store.contentRevision, feedURL: feedURL, author: author)
+        let searching = !search.isEmpty && matches?.query != query
+        let visible = visibleArticles(searching: searching)
         List {
             if !sources.isEmpty { ReaderSources(store: store, feeds: sources) }
             if let podcasts { podcasts }
-            if articles.isEmpty && sources.isEmpty && podcasts?.isEmpty != false {
+            if searching || podcasts?.searching == true {
+                ProgressView(podcasts == nil ? "正在搜索文章…" : "正在搜索…")
+                    .frame(maxWidth: .infinity).padding(.vertical, 24)
+                    .listRowSeparator(.hidden)
+            } else if visible.isEmpty && sources.isEmpty && podcasts?.isEmpty != false {
                 if store.busy && search.isEmpty {
                     ProgressView("正在刷新…").frame(maxWidth: .infinity).padding(.vertical, 60)
                         .listRowSeparator(.hidden)
@@ -568,17 +595,27 @@ struct ReaderResults: View {
                         .listRowSeparator(.hidden)
                 }
             }
-            if podcasts != nil && !articles.isEmpty {
-                Section("文章 \(articles.count)") { rows(feeds) }
+            if podcasts != nil && !visible.isEmpty {
+                Section("文章 \(visible.count)") { rows(visible, feeds: feeds) }
             } else {
-                rows(feeds)
+                rows(visible, feeds: feeds)
             }
         }
         .listStyle(.plain)
+        .task(id: query) {
+            guard searching else { return }
+            do {
+                // 用户仍在输入时避免对每个中间词扫描整份资料库。
+                try await Task.sleep(nanoseconds: 120_000_000)
+                let offsets = try await query.offsets(in: articles)
+                try Task.checkCancellation()
+                matches = (query, offsets)
+            } catch { return }
+        }
         .refreshable { await store.refresh() }
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                if showMarkAll { markAllButton }
+                if showMarkAll { markAllButton(visible) }
             }
         }
         // 打开未读文章时该行会从列表移除，详情的导航状态需独立于行。
@@ -597,13 +634,22 @@ struct ReaderResults: View {
         }
     }
 
-    private func rows(_ feeds: [URL: ReaderFeed]) -> some View {
+    private func visibleArticles(searching: Bool) -> [ReaderArticle] {
+        guard !searching else { return [] }
+        let source = search.isEmpty ? articles : (matches?.offsets ?? []).compactMap {
+            articles.indices.contains($0) ? articles[$0] : nil
+        }
+        guard starredOnly || hideRead else { return source }
+        return source.filter { (!starredOnly || $0.isStarred) && (!hideRead || !$0.isRead) }
+    }
+
+    private func rows(_ articles: [ReaderArticle], feeds: [URL: ReaderFeed]) -> some View {
         PagedRows(items: articles[...], insets: TimelineLayout.insets, hideLastSeparator: true) { article in
             articleRow(article, feed: feeds[article.feedURL])
         }.id(search)
     }
 
-    private var markAllButton: some View {
+    private func markAllButton(_ articles: [ReaderArticle]) -> some View {
         let hasUnread = articles.contains { !$0.isRead }
         return Button { store.markRead(articles) } label: {
             Image(systemName: "checkmark.circle")
@@ -734,6 +780,7 @@ private struct ReaderThumbnail: View {
         .frame(width: TimelineLayout.thumbnailSize, height: TimelineLayout.thumbnailSize)
         .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
         .accessibilityHidden(true)
+        .onDisappear { loaded = nil }
         .task(id: [cover, icon]) {
             if let cover, let image = await cover.load(html: article.html), !Task.isCancelled {
                 loaded = (cover.key, image)
@@ -745,93 +792,5 @@ private struct ReaderThumbnail: View {
 
     private func current(_ item: ReaderImage) -> UIImage? {
         loaded?.key == item.key ? loaded?.image : item.cached
-    }
-}
-
-// 选图结果按文章保存，避免不同文章用同一张装饰图开头时串图。站点图标按 URL 共享。
-private struct ReaderImage: Hashable {
-    let url: URL
-    var articleID: String?
-    var key: String { "reader:" + (articleID ?? "icon") + "\n" + url.absoluteString }
-    var cached: UIImage? { Self.images.object(forKey: key as NSString) }
-
-    private static let images: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
-        cache.totalCostLimit = 24 * 1024 * 1024
-        cache.countLimit = 240
-        return cache
-    }()
-    private static let misses: NSCache<NSString, NSDate> = {
-        let cache = NSCache<NSString, NSDate>()
-        cache.countLimit = 256
-        return cache
-    }()
-    private static let session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = nil
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
-    @MainActor private static var loading: [String: Task<UIImage?, Never>] = [:]
-
-    @MainActor func load(html: String? = nil) async -> UIImage? {
-        if let cached { return cached }
-        let id = key
-        if let retry = Self.misses.object(forKey: id as NSString), retry.timeIntervalSinceNow > 0 { return nil }
-        if let task = Self.loading[id] { return await task.value }
-        let task = Task.detached(priority: .utility) { await fetch(html: html) }
-        Self.loading[id] = task
-        defer { Self.loading[id] = nil }
-        return await task.value
-    }
-
-    private func fetch(html: String?) async -> UIImage? {
-        let id = key
-        if let data = await CoverDiskCache.shared.data(for: id),
-           let image = UIImage(data: data)?.preparingForDisplay() {
-            remember(image)
-            return image
-        }
-        let candidates = ReaderBody.coverCandidates(preferred: url, html: html)
-        for candidate in candidates {
-            guard !Task.isCancelled else { return nil }
-            guard let (image, cacheable) = await download(candidate) else { continue }
-            if cacheable {
-                remember(image)
-                // 只存缩略图，不在沙盒里重复保存原始大图。
-                if let data = image.pngData() { await CoverDiskCache.shared.store(data, for: id) }
-            }
-            return image
-        }
-        Self.misses.setObject(NSDate(timeIntervalSinceNow: 60), forKey: id as NSString)
-        return nil
-    }
-
-    private func remember(_ image: UIImage) {
-        guard let pixels = image.cgImage else { return }
-        Self.images.setObject(image, forKey: key as NSString, cost: pixels.bytesPerRow * pixels.height)
-    }
-
-    private func download(_ url: URL) async -> (UIImage, Bool)? {
-        guard ReaderSource.webURL(url.absoluteString) != nil else { return nil }
-        let request = URLRequest(url: url, timeoutInterval: 15)
-        guard let (file, response) = try? await Self.session.download(for: request) else { return nil }
-        defer { try? FileManager.default.removeItem(at: file) }
-        guard !Task.isCancelled, let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let src = CGImageSourceCreateWithURL(file as CFURL, nil),
-              let properties = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
-              let width = properties[kCGImagePropertyPixelWidth] as? Double,
-              let height = properties[kCGImagePropertyPixelHeight] as? Double else { return nil }
-        if articleID != nil {
-            guard ReaderBody.isCoverSize(width: width, height: height) else { return nil }
-        } else if min(width, height) < 16 || max(width, height) > 3 * min(width, height) { return nil }
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                                       kCGImageSourceCreateThumbnailWithTransform: true,
-                                       kCGImageSourceShouldCacheImmediately: true,
-                                       kCGImageSourceThumbnailMaxPixelSize: 240]
-        guard let pixels = CGImageSourceCreateThumbnailAtIndex(src, 0, options as CFDictionary) else { return nil }
-        let cacheable = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") != true
-        return (UIImage(cgImage: pixels), cacheable)
     }
 }

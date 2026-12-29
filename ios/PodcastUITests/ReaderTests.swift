@@ -72,7 +72,7 @@ final class ReaderTests: XCTestCase {
             connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, _ in
                 let request = String(decoding: data ?? Data(), as: UTF8.self)
                 if let video, request.hasPrefix("GET /test.mp4 ") || request.hasPrefix("HEAD /test.mp4 ") {
-                    let response = Self.videoResponse(video, request: request)
+                    let response = MediaFixture.response(video, type: "video/mp4", request: request)
                     connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
                     return
                 }
@@ -119,28 +119,6 @@ final class ReaderTests: XCTestCase {
         listener.start(queue: queue)
         wait(for: [ready], timeout: 5)
         return listener
-    }
-
-    // AVPlayer 会先请求文件开头的几个字节，再按需读取元数据和媒体区间。
-    private static func videoResponse(_ video: Data, request: String) -> Data {
-        var status = "200 OK"
-        var bytes = video.startIndex..<video.endIndex
-        var contentRange = ""
-        let prefix = "range: bytes="
-        if let header = request.lowercased().components(separatedBy: "\r\n").first(where: { $0.hasPrefix(prefix) }) {
-            let parts = header.dropFirst(prefix.count).split(separator: "-", omittingEmptySubsequences: false)
-            guard parts.count == 2, let start = Int(parts[0]), video.indices.contains(start),
-                  let end = parts[1].isEmpty ? video.indices.last : Int(parts[1]), end >= start else {
-                return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */\(video.count)\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-            }
-            status = "206 Partial Content"
-            bytes = start..<(min(end, video.count - 1) + 1)
-            contentRange = "Content-Range: bytes \(start)-\(bytes.upperBound - 1)/\(video.count)\r\n"
-        }
-        let header = "HTTP/1.1 \(status)\r\nAccept-Ranges: bytes\r\n\(contentRange)Content-Type: video/mp4\r\nContent-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
-        var response = Data(header.utf8)
-        if !request.hasPrefix("HEAD ") { response.append(video[bytes]) }
-        return response
     }
 
     @MainActor
@@ -213,6 +191,32 @@ final class ReaderTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["在我的 iPhone 上"].exists)
         XCTAssertTrue(feed.waitForExistence(timeout: 8))
         return (app, feed, article)
+    }
+
+    @MainActor
+    func testArticleBodySearchAndReadState() throws {
+        continueAfterFailure = false
+        let title = "海岸周刊"
+        let listener = try server(feedTitle: title)
+        defer { listener.cancel() }
+        let (app, _, first) = try subscribe(listener, title: title)
+        app.navigationBars.buttons.firstMatch.tap()
+        let search = app.searchFields["搜索资料库"]
+        if !search.isHittable { app.swipeDown() }
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        // 只在第二篇的正文里命中。打开后仍在同一个结果列表展示最新状态。
+        search.typeText("五十分钟\n")
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "潮汐表里的时间")).firstMatch
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertFalse(first.exists)
+        XCTAssertEqual(second.value as? String, "未读")
+        second.tap()
+        XCTAssertTrue(app.webViews.staticTexts["昨天的潮水比今天早到了五十分钟。"].firstMatch.waitForExistence(timeout: 6))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        XCTAssertEqual(second.value as? String, "已读")
+        XCTAssertFalse(first.exists)
     }
 
     @MainActor

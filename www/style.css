@@ -432,6 +432,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
   padding-top: calc(var(--top-h) + env(safe-area-inset-top, 0px));
   /* 播放器绝对定位压在列表上，最后一条要能滚到它上面 */
   padding-bottom: var(--player-h);
+  scroll-padding-top: calc(var(--top-h) + env(safe-area-inset-top, 0px));
+  scroll-padding-bottom: var(--player-h);
 }
 
 /* 一行 = 一条可横向拉动的轨道：中间是正常内容，左右各有一个抽屉。
@@ -453,6 +455,12 @@ button { font: inherit; color: inherit; cursor: pointer; }
   transition: transform .22s cubic-bezier(.2, .8, .2, 1);
 }
 .ep-slide {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  text-align: start;
   flex: 0 0 100%;
   min-width: 0;
   display: grid;
@@ -463,6 +471,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
   padding: 8px var(--space-inline);
   /* border-bottom: 1px solid var(--line); */
   min-height: 72px;
+}
+.ep-slide:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+@media (prefers-reduced-motion: reduce) {
+  .ep-track { transition: none; }
 }
 .ep.open-right .ep-track { transform: translateX(calc(-1 * var(--ep-drawer-w))); }
 .ep.open-left .ep-track { transform: translateX(var(--ep-left-w)); }
@@ -482,6 +494,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 }
 .ep-main { min-width: 0; }
 .ep-meta {
+  display: block;
   font-size: var(--dim-font-size);
   color: var(--dim);
   white-space: pre-wrap;
@@ -497,7 +510,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   overflow: hidden;
 }
 .ep.done .ep-title { color: var(--dim); }
-.ep-bar { height: 2px; background: var(--track); border-radius: 2px; margin-top: 7px; overflow: hidden; }
+.ep-bar { display: block; height: 2px; background: var(--track); border-radius: 2px; margin-top: 7px; overflow: hidden; }
 .ep-bar > i { display: block; height: 100%; background: var(--accent); }
 
 /* 抽屉本身：露出后才看得到「完播」按钮。绝对定位挂在轨道两侧，不参与

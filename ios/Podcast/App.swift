@@ -22,28 +22,36 @@ struct PodcastApp: App {
 
     var body: some Scene {
         WindowGroup {
-            LibraryView()
-                .environmentObject(library)
-                .environmentObject(delegate.reader)
-                .environmentObject(playlists)
-                .environmentObject(library.now)
-                .environmentObject(library.downloads)
-                .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
-                .environment(\.locale, Locale(identifier: "zh_CN"))
-                .tint(.podcast)
-                .onChange(of: phase) { phase in
-                    if phase == .active {
-                        warmPodcastRoute()
-                        Task { await delegate.refreshForeground() }
-                    } else if phase == .background {
-                        library.checkpoint()
-                        LatestRefresh.schedule(enabled: library.needsBackgroundRefresh)
-                    }
-                }
-                .task {
-                    if phase == .active { await delegate.refreshForeground() }
-                }
+            if AppDelegate.runningUnitTests {
+                Color.clear
+            } else {
+                rootView
+            }
         }
+    }
+
+    private var rootView: some View {
+        LibraryView()
+            .environmentObject(library)
+            .environmentObject(delegate.reader)
+            .environmentObject(playlists)
+            .environmentObject(library.now)
+            .environmentObject(library.downloads)
+            .preferredColorScheme(appearance == "dark" ? .dark : appearance == "light" ? .light : nil)
+            .environment(\.locale, Locale(identifier: "zh_CN"))
+            .tint(.podcast)
+            .onChange(of: phase) { phase in
+                if phase == .active {
+                    warmPodcastRoute()
+                    Task { await delegate.refreshForeground() }
+                } else if phase == .background {
+                    library.checkpoint()
+                    LatestRefresh.schedule(enabled: library.needsBackgroundRefresh)
+                }
+            }
+            .task {
+                if phase == .active { await delegate.refreshForeground() }
+            }
     }
 }
 
@@ -75,8 +83,14 @@ enum LatestRefresh {
 
 @MainActor
 final class AppDelegate: NSObject, UIApplicationDelegate {
+    // 单元测试宿主不打开用户订阅、触发后台下载或连接真实服务。
+    #if DEBUG
+    static let runningUnitTests = NSClassFromString("XCTestCase") != nil
+    #else
+    static let runningUnitTests = false
+    #endif
     lazy var library = Library()
-    let reader = ReaderStore()
+    lazy var reader = ReaderStore()
 
     private var didSchedule = false
 
@@ -92,11 +106,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
 
     private func refreshPodcasts() async -> Bool {
         guard library.needsBackgroundRefresh else { return true }
-        library.cleanFinishedItems()
-        guard library.downloadLatest else { return true }
+        // 只开启自动清理时，不为未到期的条目联网。到期后走同一条同步、复查流程。
+        guard library.downloadLatest || library.hasExpiredItems else { return true }
         warmPodcastRoute()
         await library.refresh(force: false)
-        return library.notice == nil
+        return library.notice == nil && !library.syncError
     }
 
     func refreshSubscriptions() async -> Bool {
@@ -107,6 +121,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions options: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        guard !Self.runningUnitTests else { return true }
         BGTaskScheduler.shared.register(forTaskWithIdentifier: LatestRefresh.identifier, using: .main) { [self] task in
             let refresh = Task { @MainActor in
                 LatestRefresh.schedule(enabled: library.needsBackgroundRefresh)

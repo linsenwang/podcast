@@ -2,7 +2,7 @@ import SwiftUI
 import AVKit
 
 func clockText(_ value: Double) -> String {
-    let n = Int(max(0, value))
+    let n = max(0, Int(exactly: value.rounded(.towardZero)) ?? 0)
     let prefix = n >= 3600 ? "\(n / 3600):" : ""
     return prefix + String(format: n >= 3600 ? "%02d:%02d" : "%d:%02d", n / 60 % 60, n % 60)
 }
@@ -602,7 +602,7 @@ private struct PlayerVolume: View {
             }
             .frame(height: 44)
             .accessibilityRepresentation {
-                Slider(value: Binding(get: { value }, set: library.player.setVolume), in: 0...limit, step: 0.01)
+                Slider(value: Binding(get: { value }, set: { library.player.setVolume($0) }), in: 0...limit, step: 0.01)
                     .accessibilityLabel("播客音量")
                     .accessibilityValue(percent)
             }
@@ -964,7 +964,7 @@ private struct VolumeControl: View {
                     }
                 }
                 .accessibilityHidden(true)
-            Slider(value: Binding(get: { Double(now.state.volume) }, set: library.player.setVolume),
+            Slider(value: Binding(get: { Double(now.state.volume) }, set: { library.player.setVolume($0) }),
                    in: 0...now.state.volumeLimit, step: 0.01)
                 .accessibilityLabel("播客音量")
                 .accessibilityValue(volume)
@@ -984,7 +984,7 @@ struct AudioMixingToggle: View {
     var body: some View {
         let title = "同时播放"
         Toggle(isOn: Binding(
-            get: { now.state.mixesWithMusic }, set: library.player.setMixesWithMusic
+            get: { now.state.mixesWithMusic }, set: { library.player.setMixesWithMusic($0) }
         )) {
             if inMenu { menuLabel(title, systemImage: "speaker.wave.2") }
             else { Text(title) }
