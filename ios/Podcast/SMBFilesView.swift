@@ -696,7 +696,7 @@ private struct SMBTile: View {
             .overlay(alignment: .bottomTrailing) {
                 if item.directory && thumbnail != nil {
                     Image(systemName: "folder.fill").font(.caption.bold()).foregroundColor(.white)
-                        .padding(4).background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 5))
+                        .padding(4).background(.blue, in: RoundedRectangle(cornerRadius: 5))
                         .padding(4).accessibilityLabel("文件夹封面")
                 } else if item.movie {
                     Image(systemName: "play.circle.fill").foregroundColor(.white)
@@ -704,7 +704,7 @@ private struct SMBTile: View {
                 } else if item.ext == "pdf", thumbnail != nil {
                     Text("PDF").font(.system(size: grid ? 10 : 8, weight: .bold))
                         .foregroundColor(.white).padding(.horizontal, 4).padding(.vertical, 2)
-                        .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 4))
+                        .background(.red, in: RoundedRectangle(cornerRadius: 4))
                         .padding(4).accessibilityHidden(true)
                 }
             }
