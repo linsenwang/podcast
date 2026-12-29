@@ -425,12 +425,21 @@ private struct SMBListing {
 
 // 以固定步长读取原数组，避免重绘时为每一列再分配一份数组。
 private struct SMBColumn: RandomAccessCollection {
+    struct Cell: Identifiable {
+        let index: Int
+        let item: SMBEntry
+        var id: String { item.id }
+    }
+
     let items: [SMBEntry]
     let column: Int
     let columns: Int
     var startIndex: Int { 0 }
     var endIndex: Int { (items.count + columns - 1 - column) / columns }
-    subscript(index: Int) -> SMBEntry { items[column + index * columns] }
+    subscript(row: Int) -> Cell {
+        let index = column + row * columns
+        return Cell(index: index, item: items[index])
+    }
 }
 
 private struct SMBDirectory: View {
@@ -483,15 +492,17 @@ private struct SMBDirectory: View {
                         HStack(alignment: .top, spacing: gap) {
                             ForEach(0..<count, id: \.self) { index in
                                 LazyVStack(spacing: gap + 6) {
-                                    ForEach(SMBColumn(items: visible, column: index, columns: count)) { item in
-                                        cell(item)
+                                    ForEach(SMBColumn(items: visible, column: index, columns: count)) { position in
+                                        cell(position, columns: count)
                                     }
                                 }.frame(maxWidth: .infinity)
                             }
                         }
                     } else {
                         LazyVGrid(columns: Array(repeating: column, count: count), spacing: grid ? gap + 6 : 10) {
-                            ForEach(visible) { item in cell(item) }
+                            ForEach(SMBColumn(items: visible, column: 0, columns: 1)) { position in
+                                cell(position, columns: count)
+                            }
                         }
                     }
                 }.buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 10)
@@ -542,13 +553,31 @@ private struct SMBDirectory: View {
         }
     }
 
-    @ViewBuilder private func cell(_ item: SMBEntry) -> some View {
-        if item.directory {
-            NavigationLink {
-                SMBDirectory(folder: folder.child(item))
-            } label: { tile(item) }
-        } else {
-            Button { selected = item } label: { tile(item) }
+    private struct PrefetchID: Equatable {
+        let query: SMBListing.Query?
+        let index: Int
+        let columns: Int
+        let rows: Int
+    }
+
+    private func cell(_ position: SMBColumn.Cell, columns: Int) -> some View {
+        let item = position.item
+        let id = PrefetchID(query: listing?.query, index: position.index, columns: columns, rows: grid ? 4 : 10)
+        return Group {
+            if item.directory {
+                NavigationLink {
+                    SMBDirectory(folder: folder.child(item))
+                } label: { tile(item) }
+            } else {
+                Button { selected = item } label: { tile(item) }
+            }
+        }
+        .task(id: id, priority: .utility) { [listing] in
+            // 快速滑过的格子不触发预取。按各列自己的进度向下读，兼容原比例瀑布流。
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            guard !Task.isCancelled, let listing else { return }
+            await SMBThumbnails.shared.prefetch(folder, in: listing.visible, after: id.index,
+                                                columns: id.columns, rows: id.rows)
         }
     }
 

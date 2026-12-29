@@ -162,7 +162,8 @@ actor SMBThumbnails {
         let item: SMBEntry
         let key: String
         var work: Task<Void, Never>?
-        var waiters: [UUID: CheckedContinuation<SMBThumbnail?, Never>] = [:]
+        var waiters: [UUID: (continuation: CheckedContinuation<SMBThumbnail?, Never>, visible: Bool)] = [:]
+        var visible: Bool { waiters.values.contains { $0.visible } }
 
         init(_ folder: SMBFolder, _ item: SMBEntry, _ key: String) {
             self.folder = folder
@@ -206,7 +207,19 @@ actor SMBThumbnails {
         return SMBThumbnail(key, image.preparingForDisplay() ?? image)
     }
 
-    func image(_ folder: SMBFolder, _ item: SMBEntry, key: String) async -> SMBThumbnail? {
+    func prefetch(_ folder: SMBFolder, in items: [SMBEntry], after index: Int, columns: Int, rows: Int) async {
+        // 从近到远串行预取，相邻格子重叠的部分复用同一请求或内存缓存。
+        let stamp = generation
+        for row in 1...rows {
+            let next = index + row * columns
+            guard next < items.count, stamp == generation, !Task.isCancelled else { return }
+            let item = items[next]
+            guard item.visibleByDefault else { continue }
+            _ = await image(folder, item, key: folder.thumbnailKey(item), prefetch: true)
+        }
+    }
+
+    func image(_ folder: SMBFolder, _ item: SMBEntry, key: String, prefetch: Bool = false) async -> SMBThumbnail? {
         let session = folder.thumbnails.session
         if item.directory, let cleanup = refreshing[session] {
             let stamp = generation
@@ -220,10 +233,11 @@ actor SMBThumbnails {
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 if let request = requests[id] {
-                    request.waiters[waiter] = continuation
+                    request.waiters[waiter] = (continuation, !prefetch)
+                    if !prefetch, request.work == nil { startNext() }
                 } else {
                     let request = Request(folder, item, key)
-                    request.waiters[waiter] = continuation
+                    request.waiters[waiter] = (continuation, !prefetch)
                     requests[id] = request
                     enqueue(id, request)
                 }
@@ -257,13 +271,13 @@ actor SMBThumbnails {
     private func complete(_ id: String, _ request: Request, _ value: SMBThumbnail?) {
         requests[id] = nil
         if let value { request.folder.thumbnails.insert(value) }
-        for waiter in request.waiters.values { waiter.resume(returning: value) }
+        for waiter in request.waiters.values { waiter.continuation.resume(returning: value) }
         request.waiters.removeAll()
     }
 
     private func cancel(_ id: String, _ waiter: UUID) {
         guard let request = requests[id] else { return }
-        request.waiters.removeValue(forKey: waiter)?.resume(returning: nil)
+        request.waiters.removeValue(forKey: waiter)?.continuation.resume(returning: nil)
         guard request.waiters.isEmpty else { return }
         if request.work == nil {
             requests[id] = nil
@@ -281,7 +295,10 @@ actor SMBThumbnails {
 
     private func startNext() {
         while active < 3 && !pending.isEmpty {
-            let id = pending.removeFirst()
+            // 已进入视野的请求随时提级，预取最多占两个名额。
+            let visible = pending.firstIndex { requests[$0]?.visible == true }
+            guard visible != nil || active < 2 else { return }
+            let id = pending.remove(at: visible ?? pending.startIndex)
             guard let request = requests[id] else { continue }
             active += 1
             request.work = Task {

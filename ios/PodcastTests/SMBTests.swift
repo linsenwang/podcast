@@ -26,6 +26,53 @@ final class SMBTests: XCTestCase {
         XCTAssertEqual(directory.symbol, "folder.fill")
     }
 
+    func testPrefetchFollowsColumnAndReusesThumbnails() async throws {
+        let login = SMBLogin(host: "offline.invalid", share: "fixture", user: "", password: "", guest: true)
+        let folder = try login.connect(cache: false)
+        let items = [file("0.jpg"), file("1.jpg"), file("2.jpg"), file("3.txt"), file("4.jpg"),
+                     file("5.pdf"), file("6.jpg"), file("7.mov"), file("8.jpg"), file("9.jpg")]
+        let cache = SMBThumbnails { _, _, key, _ in SMBThumbnail(key, nil) }
+        await cache.prefetch(folder, in: items, after: 1, columns: 2, rows: 3)
+        let keys = items.map { folder.thumbnailKey($0) }
+        XCTAssertEqual(keys.indices.filter { folder.thumbnails.get(keys[$0]) != nil }, [5, 7])
+        let hit = try XCTUnwrap(folder.thumbnails.get(keys[5]))
+        let visible = await cache.image(folder, items[5], key: keys[5])
+        XCTAssertTrue(visible === hit)
+
+        await cache.prefetch(folder, in: items, after: 7, columns: 1, rows: 10)
+        XCTAssertEqual(keys.indices.filter { folder.thumbnails.get(keys[$0]) != nil }, [5, 7, 8, 9])
+    }
+
+    func testPrefetchLeavesRoomForVisibleThumbnails() async throws {
+        let login = SMBLogin(host: "offline.invalid", share: "fixture", user: "", password: "", guest: true)
+        let folder = try login.connect(cache: false)
+        let items = (0...4).map { file("\($0).jpg") }
+        let started = expectation(description: "Two prefetches running")
+        started.expectedFulfillmentCount = 2
+        let visible = expectation(description: "Visible image loads before blocked prefetches finish")
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let cache = SMBThumbnails { _, item, key, _ in
+            if item.id == items[4].id {
+                visible.fulfill()
+            } else {
+                if item.id != items[3].id { started.fulfill() }
+                for await _ in gate { break }
+            }
+            return SMBThumbnail(key, nil)
+        }
+        let tasks = (0...1).map { index in
+            Task { await cache.prefetch(folder, in: items, after: index, columns: 1, rows: 1) }
+        }
+        await fulfillment(of: [started], timeout: 3)
+        let queued = Task { await cache.prefetch(folder, in: items, after: 2, columns: 1, rows: 1) }
+        let display = Task { await cache.image(folder, items[4], key: folder.thumbnailKey(items[4])) }
+        await fulfillment(of: [visible], timeout: 3)
+        release.finish()
+        for task in tasks { await task.value }
+        await queued.value
+        _ = await display.value
+    }
+
     func testRefreshingFolderRejectsInFlightCover() async throws {
         // connect 只创建未连接的句柄。注入生成器以便精确控制返回时间，全程不发起网络请求。
         let login = SMBLogin(host: "offline.invalid", share: "fixture", user: "", password: "", guest: true)
