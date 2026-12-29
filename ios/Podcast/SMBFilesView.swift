@@ -65,7 +65,6 @@ struct SMBFilesView: View {
         }
         .disabled(connecting != nil)
         .navigationTitle("文件")
-        .reservingMiniPlayer()
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button { editor = SMBEditor() } label: { Image(systemName: "plus") }
@@ -375,7 +374,6 @@ private struct SMBDirectory: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .reservingMiniPlayer()
         .navigationTitle(folder.title).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索当前文件夹")
         .toolbar {

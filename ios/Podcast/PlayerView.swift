@@ -26,7 +26,8 @@ struct TransportPress: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let pressed = configuration.isPressed
         return configuration.label
-            .opacity(!enabled ? 0.4 : pressed ? 0.65 : 1)
+            .foregroundColor(enabled ? nil : .secondary)
+            .opacity(pressed ? 0.65 : 1)
             .scaleEffect(pressed && !reduceMotion ? scale : 1)
             .rotationEffect(.degrees(pressed && !reduceMotion ? turn : 0))
             .animation(reduceMotion ? nil : pressed ? .easeOut(duration: 0.08) :
@@ -892,7 +893,7 @@ private struct QueuePicker: View {
                 }
                 Spacer(minLength: 0)
                 Image(systemName: canAdd ? "plus.circle" : "checkmark.circle.fill")
-                    .font(.title3).foregroundStyle(canAdd ? Color.podcast : .secondary)
+                    .font(.title3).foregroundStyle(Color.control(active: canAdd))
                     .accessibilityLabel(canAdd ? "添加到队列末尾" : "已在队列中")
             }
             .multilineTextAlignment(.leading)
@@ -959,7 +960,7 @@ private struct VolumeControl: View {
                         Image(systemName: "speaker.wave.1.fill")
                     } else {
                         Text(volume).font(.caption.monospacedDigit()).fixedSize()
-                            .foregroundStyle(now.state.volume > 1 ? Color.podcast : .secondary)
+                            .foregroundStyle(Color.control(active: now.state.volume > 1))
                     }
                 }
                 .accessibilityHidden(true)

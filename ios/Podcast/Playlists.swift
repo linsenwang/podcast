@@ -297,7 +297,7 @@ private struct PlaylistPicker: View {
                         HStack {
                             PlaylistTrack(episode: episode)
                             Image(systemName: active ? "checkmark.circle.fill" : "circle")
-                                .font(.title2).foregroundStyle(active ? Color.podcast : .secondary)
+                                .font(.title2).foregroundStyle(Color.control(active: active))
                         }
                     }.buttonStyle(.plain)
                     .accessibilityAddTraits(active ? .isSelected : [])

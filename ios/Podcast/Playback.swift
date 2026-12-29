@@ -3,6 +3,75 @@ import MediaPlayer
 import MediaToolbox
 import UIKit
 import ImageIO
+import CryptoKit
+
+// 阅读与播客共用磁盘预算。调用方只写入已验证的图片，键中的订阅地址不落盘。
+actor CoverDiskCache {
+    static let shared = CoverDiskCache()
+    private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CoverImages", isDirectory: true)
+    private let maxAge: TimeInterval = 7 * 24 * 3600
+    private let maxFileSize = 8 * 1024 * 1024
+    private let capacity = 128 * 1024 * 1024
+    private var writeBudget = 0
+
+    private func file(for key: String) -> URL {
+        let name = SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(name)
+    }
+
+    func data(for key: String) -> Data? {
+        guard !Task.isCancelled else { return nil }
+        let url = file(for: key)
+        guard let attributes = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) else { return nil }
+        guard let date = attributes.contentModificationDate, date.timeIntervalSinceNow > -maxAge,
+              let size = attributes.fileSize, (1...maxFileSize).contains(size) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        return try? Data(contentsOf: url)
+    }
+
+    func store(_ data: Data, for key: String) {
+        guard !Task.isCancelled, (1...maxFileSize).contains(data.count) else { return }
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            if writeBudget < data.count { try trim() }
+            guard writeBudget >= data.count else { return }
+            try data.write(to: file(for: key), options: .atomic)
+            writeBudget -= data.count
+        } catch {
+            // 缓存不可用时仍允许正常显示本次解码结果。
+        }
+    }
+
+    // 首次写入或预算耗尽时才扫描。清到容量的 7/8，预留下一批写入空间。
+    private func trim() throws {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .fileSizeKey]
+        let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys))
+        let cutoff = Date().addingTimeInterval(-maxAge)
+        var used = 0
+        var entries: [(url: URL, date: Date, size: Int)] = []
+        for url in files {
+            guard let info = try? url.resourceValues(forKeys: keys), let date = info.contentModificationDate,
+                  let size = info.fileSize, (1...maxFileSize).contains(size), date > cutoff else {
+                try? FileManager.default.removeItem(at: url)
+                continue
+            }
+            used += size
+            entries.append((url, date, size))
+        }
+        let target = capacity * 7 / 8
+        if used > target {
+            for entry in entries.sorted(by: { $0.date < $1.date }) {
+                try FileManager.default.removeItem(at: entry.url)
+                used -= entry.size
+                if used <= target { break }
+            }
+        }
+        writeBudget = capacity - used
+    }
+}
 
 // 列表、播放器前景与背景、锁屏共同订阅同一张解码后的封面。
 // 主线程只管理订阅和同步内存命中，下载与 ImageIO 解码均在后台执行。
@@ -15,8 +84,12 @@ enum PodcastArtwork {
         return cache
     }()
 
+    private struct Artwork {
+        let image: UIImage
+        let cacheable: Bool
+    }
     private struct Request {
-        let task: Task<UIImage?, Never>
+        let task: Task<Artwork?, Never>
         var subscribers = 0
     }
     private static var requests: [URL: Request] = [:]
@@ -31,14 +104,14 @@ enum PodcastArtwork {
         let task = requests[url]?.task ?? Task.detached(priority: .utility) { await download(url) }
         requests[url, default: Request(task: task)].subscribers += 1
         return await withTaskCancellationHandler {
-            let image = await task.value
+            let result = await task.value
             if requests[url]?.task == task {
                 requests[url] = nil
-                if let image, let pixels = image.cgImage {
-                    cache.setObject(image, forKey: url as NSURL, cost: pixels.bytesPerRow * pixels.height)
+                if let result, result.cacheable, let pixels = result.image.cgImage {
+                    cache.setObject(result.image, forKey: url as NSURL, cost: pixels.bytesPerRow * pixels.height)
                 }
             }
-            return Task.isCancelled ? nil : image
+            return Task.isCancelled ? nil : result?.image
         } onCancel: {
             Task { @MainActor in
                 guard requests[url]?.task == task else { return }
@@ -51,12 +124,24 @@ enum PodcastArtwork {
         }
     }
 
-    private nonisolated static func download(_ url: URL) async -> UIImage? {
-        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+    private nonisolated static func download(_ url: URL) async -> Artwork? {
+        let key = "podcast:" + url.absoluteString
+        if let data = await CoverDiskCache.shared.data(for: key), !Task.isCancelled, let image = decode(data) {
+            return Artwork(image: image, cacheable: true)
+        }
+        guard !Task.isCancelled else { return nil }
+        var request = URLRequest(url: url)
         request.networkServiceType = .background
         guard let (data, response) = try? await URLSession.shared.data(for: request),
               !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+              let image = decode(data) else { return nil }
+        let cacheable = http.value(forHTTPHeaderField: "Cache-Control")?.lowercased().contains("no-store") != true
+        if cacheable { await CoverDiskCache.shared.store(data, for: key) }
+        return Artwork(image: image, cacheable: cacheable)
+    }
+
+    private nonisolated static func decode(_ data: Data) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return nil }
         // 服务端通常已提供小图。对直接返回的原图限制长边，避免列表滚动时全尺寸解码。
         let options: [CFString: Any] = [
@@ -229,6 +314,9 @@ final class Playback {
     private var endObservers: [NSObjectProtocol] = []
     private var sessionObservers: [NSObjectProtocol] = []
     private weak var activeVideo: AVPlayer?
+    private var readerVideo: (title: String, artist: String, rate: Float)?
+    private var videoObservations: [NSKeyValueObservation] = []
+    private var videoTimeJump: NSObjectProtocol?
     private var remoteTargets: [(MPRemoteCommand, Any)] = []
     private var artworkTask: Task<Void, Never>?
     private var audioMixTask: Task<Void, Never>?
@@ -385,10 +473,12 @@ final class Playback {
         ended = false
         published = false
         playbackError = nil
-        nowPlaying.nowPlayingInfo = nil
+        if activeVideo == nil {
+            nowPlaying.nowPlayingInfo = nil
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
         persist()
         updateRemoteCommands()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
         onChange?()
     }
 
@@ -453,7 +543,7 @@ final class Playback {
                 }
                 return
             }
-        } else if enabled && !interrupted {
+        } else if enabled && !interrupted && activeVideo == nil {
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
         }
         mixesWithMusic = enabled
@@ -466,30 +556,93 @@ final class Playback {
 
     // 视频接管音频会话时，不能让锁屏的播放操作同时唤醒暂停的播客。
     func prepareVideo(_ video: AVPlayer) {
+        if let previous = activeVideo, previous !== video { previous.pause() }
         if wantsPlayback { pause() }
+        resumeAfterInterruption = false
+        clearVideoObservers()
         activeVideo = video
-        for (command, target) in remoteTargets { command.removeTarget(target) }
-        remoteTargets.removeAll()
-        if published { nowPlaying.nowPlayingInfo = nil }
+        removeRemoteCommands()
+        nowPlaying.nowPlayingInfo = nil
         video.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
         do {
-            try session.setCategory(.playback, mode: .moviePlayback, policy: .default)
+            try session.setCategory(.playback, mode: .moviePlayback, policy: .default, options: [])
             try session.setActive(true)
         } catch { NSLog("无法激活视频音频会话 %@", error.localizedDescription) }
     }
 
+    // 阅读视频由本应用发布媒体信息。SMB 预览沿用不带标题的入口。
+    func prepareVideo(_ video: AVPlayer, title: String, artist: String) {
+        guard activeVideo !== video || readerVideo == nil else { return }
+        prepareVideo(video)
+        readerVideo = (title.displayText, artist.displayText, 1)
+        configureRemoteCommands()
+        let refresh = { [weak self, weak video] in
+            DispatchQueue.main.async {
+                guard let self, let video, self.activeVideo === video else { return }
+                self.publishVideo(video)
+            }
+        }
+        videoObservations = [
+            video.observe(\.timeControlStatus, options: [.new]) { _, _ in refresh() },
+            video.observe(\.rate, options: [.new]) { _, _ in refresh() }
+        ]
+        if let item = video.currentItem {
+            videoObservations.append(item.observe(\.duration, options: [.new]) { _, _ in refresh() })
+            videoTimeJump = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemTimeJumped, object: item, queue: .main
+            ) { _ in refresh() }
+        }
+        publishVideo(video)
+    }
+
+    private func clearVideoObservers() {
+        readerVideo = nil
+        videoObservations.removeAll()
+        if let videoTimeJump { NotificationCenter.default.removeObserver(videoTimeJump) }
+        videoTimeJump = nil
+    }
+
+    private func publishVideo(_ video: AVPlayer) {
+        if video.rate > 0 { readerVideo?.rate = video.rate }
+        guard let readerVideo else { return }
+        let time = video.currentTime().seconds
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: readerVideo.title,
+            MPMediaItemPropertyArtist: readerVideo.artist,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.video.rawValue,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: time.isFinite ? max(0, time) : 0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: readerVideo.rate,
+            MPNowPlayingInfoPropertyPlaybackRate: video.timeControlStatus == .playing ? video.rate : 0
+        ]
+        if let duration = video.currentItem?.duration.seconds, duration.isFinite, duration > 0 {
+            info[MPMediaItemPropertyPlaybackDuration] = duration
+        }
+        nowPlaying.nowPlayingInfo = info
+        updateRemoteCommands()
+    }
+
     func finishVideo(_ video: AVPlayer) {
         guard activeVideo === video else { return }
+        clearVideoObservers()
+        removeRemoteCommands()
         activeVideo = nil
-        if !wantsPlayback { try? session.setActive(false, options: .notifyOthersOnDeactivation) }
+        nowPlaying.nowPlayingInfo = nil
+        if !wantsPlayback {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            try? configurePodcastSession(mixing: mixesWithMusic)
+        }
         configureRemoteCommands()
         publishNowPlaying()
     }
 
-    private func activateSession(mixing: Bool) throws {
+    private func configurePodcastSession(mixing: Bool) throws {
         try session.setCategory(.playback, mode: .spokenAudio,
                                 policy: mixing ? .default : .longFormAudio,
                                 options: mixing ? .mixWithOthers : [])
+    }
+
+    private func activateSession(mixing: Bool) throws {
+        try configurePodcastSession(mixing: mixing)
         try session.setActive(true)
     }
 
@@ -523,6 +676,10 @@ final class Playback {
 
     private func start(rewind: Bool) {
         guard let episode, !wantsPlayback else { onChange?(); return }
+        if let video = activeVideo {
+            video.pause()
+            finishVideo(video)
+        }
         playbackError = nil
         if ended {
             ended = false
@@ -714,7 +871,9 @@ final class Playback {
         seekTarget = at > 0 ? at : nil
         playbackError = message
         changed()
-        try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        if activeVideo == nil {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func observePlayer() {
@@ -815,10 +974,45 @@ final class Playback {
         updateRemoteCommands()
     }
 
+    private func removeRemoteCommands() {
+        for (command, target) in remoteTargets { command.removeTarget(target) }
+        remoteTargets.removeAll()
+    }
+
+    private func handleVideoCommand(_ event: MPRemoteCommandEvent, video: AVPlayer) {
+        guard let readerVideo else { return }
+        let commands = MPRemoteCommandCenter.shared()
+        let command = event.command
+        let time = video.currentTime().seconds
+        let duration = video.currentItem?.duration.seconds ?? .nan
+        if command == commands.pauseCommand ||
+            (command == commands.togglePlayPauseCommand && video.timeControlStatus != .paused) {
+            video.pause()
+        } else if command == commands.playCommand || command == commands.togglePlayPauseCommand {
+            try? session.setActive(true)
+            if duration.isFinite && time >= duration { video.seek(to: .zero) }
+            video.playImmediately(atRate: readerVideo.rate)
+        } else if duration.isFinite && duration > 0 {
+            let target: Double
+            if let change = event as? MPChangePlaybackPositionCommandEvent {
+                target = change.positionTime
+            } else {
+                let backward = command == commands.skipBackwardCommand || command == commands.previousTrackCommand
+                let interval = (event as? MPSkipIntervalCommandEvent)?.interval ?? (backward ? 10 : 30)
+                target = time + (backward ? -interval : interval)
+            }
+            guard target.isFinite else { return }
+            video.seek(to: CMTime(seconds: max(0, min(target, duration)), preferredTimescale: 600))
+        }
+    }
+
     private func install(_ command: MPRemoteCommand, action: @escaping (Playback, MPRemoteCommandEvent) -> Void) {
+        let owner = activeVideo.map(ObjectIdentifier.init)
         let target = command.addTarget { [weak self] event in
             DispatchQueue.main.async {
-                if let self, self.episode != nil, self.activeVideo == nil { action(self, event) }
+                guard let self, self.activeVideo.map(ObjectIdentifier.init) == owner else { return }
+                if let video = self.activeVideo { self.handleVideoCommand(event, video: video) }
+                else if self.episode != nil { action(self, event) }
             }
             return .success
         }
@@ -826,17 +1020,21 @@ final class Playback {
     }
 
     private func updateRemoteCommands() {
-        guard activeVideo == nil else { return }
+        guard activeVideo == nil || readerVideo != nil else { return }
         let commands = MPRemoteCommandCenter.shared()
-        let available = episode != nil
-        commands.nextTrackCommand.isEnabled = available
-        commands.previousTrackCommand.isEnabled = available
-        commands.playCommand.isEnabled = available && !wantsPlayback
-        commands.pauseCommand.isEnabled = available && wantsPlayback
+        let available = activeVideo != nil || episode != nil
+        let playing = activeVideo.map { $0.timeControlStatus != .paused } ?? wantsPlayback
+        let length = activeVideo.map { $0.currentItem?.duration.seconds ?? 0 } ?? duration
+        let seekable = available && length.isFinite && length > 0
+        let canSkip = activeVideo == nil ? available : seekable
+        commands.nextTrackCommand.isEnabled = canSkip
+        commands.previousTrackCommand.isEnabled = canSkip
+        commands.playCommand.isEnabled = available && !playing
+        commands.pauseCommand.isEnabled = available && playing
         commands.togglePlayPauseCommand.isEnabled = available
-        commands.skipBackwardCommand.isEnabled = available
-        commands.skipForwardCommand.isEnabled = available
-        commands.changePlaybackPositionCommand.isEnabled = available && duration > 0
+        commands.skipBackwardCommand.isEnabled = canSkip
+        commands.skipForwardCommand.isEnabled = canSkip
+        commands.changePlaybackPositionCommand.isEnabled = seekable
     }
 
     private func observeSession() {
