@@ -194,6 +194,75 @@ final class ReaderTests: XCTestCase {
     }
 
     @MainActor
+    func testReaderSwipeSettings() throws {
+        continueAfterFailure = false
+        let title = "阅读滑动测试"
+        let listener = try server(feedTitle: title)
+        defer { listener.cancel() }
+        let (app, feed, article) = try subscribe(listener, title: title)
+        app.navigationBars.buttons.firstMatch.tap()
+        app.navigationBars.buttons["资料库选项与设置"].tap()
+        app.buttons["设置"].tap()
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 4))
+        app.buttons["阅读滑动操作"].tap()
+        app.buttons["swipe.left.1"].tap()
+        app.buttons["已读"].tap()
+        app.buttons["swipe.left.2"].tap()
+        app.buttons["全部已读"].tap()
+        app.buttons["swipe.right.1"].tap()
+        app.buttons["星标"].tap()
+        let color = app.buttons["swipe.left.0.color"]
+        color.tap()
+        capture("ReaderSwipeColors")
+        app.buttons["薄荷绿"].tap()
+        XCTAssertEqual(color.value as? String, "薄荷绿")
+        capture("ReaderSwipeSettings")
+        app.tabBars.buttons["阅读"].tap()
+        XCTAssertTrue(article.waitForExistence(timeout: 5))
+        let second = app.buttons.matching(NSPredicate(format: "label CONTAINS '潮汐表里的时间'")).firstMatch
+        let position = article.frame.minY
+        article.swipeRow(right: true)
+        XCTAssertTrue(app.buttons["已读"].exists)
+        XCTAssertTrue(app.buttons["全部已读"].exists)
+        capture("ReaderSwipeMarks")
+        article.tap()
+        article.swipeRow(right: true, full: true)
+        XCTAssertEqual(article.value as? String, "未读，已加星标")
+        article.swipeRow(right: false, full: true)
+        XCTAssertEqual(article.value as? String, "已读，已加星标")
+        XCTAssertEqual(article.frame.minY, position, accuracy: 1)
+        XCTAssertEqual(second.value as? String, "未读")
+        article.swipeRow(right: true)
+        XCTAssertTrue(app.buttons["全部已读"].exists)
+        capture("ReaderSwipeButtons")
+        app.buttons["未读"].tap()
+        XCTAssertEqual(article.value as? String, "未读，已加星标")
+        article.press(forDuration: 0.8)
+        app.buttons["标为已读"].firstMatch.tap()
+        XCTAssertEqual(article.value as? String, "已读，已加星标")
+        XCTAssertEqual(article.frame.minY, position, accuracy: 1)
+        let start = article.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(article.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(second.value as? String, "未读")
+        second.swipeRow(right: true)
+        app.buttons["全部已读"].tap()
+        app.buttons["全部标为已读"].firstMatch.tap()
+        XCTAssertEqual(second.value as? String, "已读")
+        app.tabBars.buttons["资料库"].tap()
+        app.buttons["恢复默认"].tap()
+        XCTAssertEqual(color.value as? String, "默认颜色")
+        app.navigationBars["阅读滑动操作"].buttons.firstMatch.tap()
+        app.navigationBars["设置"].buttons.firstMatch.tap()
+        app.buttons["reader.sources"].tap()
+        feed.press(forDuration: 0.8)
+        app.buttons["取消订阅"].firstMatch.tap()
+        app.alerts.buttons["取消订阅"].tap()
+        XCTAssertTrue(feed.waitForNonExistence(timeout: 5))
+    }
+
+    @MainActor
     func testArticleBodySearchAndReadState() throws {
         continueAfterFailure = false
         let title = "海岸周刊"
@@ -564,7 +633,7 @@ final class ReaderTests: XCTestCase {
         XCTAssertTrue(article.waitForExistence(timeout: 4))
         article.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).press(forDuration: 0.1, thenDragTo: article.coordinate(withNormalizedOffset: CGVector(dx: 0.64, dy: 0.5)))
         capture("ReadSwipe")
-        app.buttons["标为未读"].firstMatch.tap()
+        app.buttons["未读"].firstMatch.tap()
         XCTAssertEqual(article.value as? String, "未读")
         XCTAssertTrue(app.buttons["reader.markAll"].isEnabled)
         article.press(forDuration: 0.8)
@@ -608,7 +677,7 @@ final class ReaderTests: XCTestCase {
         article.coordinate(withNormalizedOffset: CGVector(dx: 0.08, dy: 0.5)).press(
             forDuration: 0.1, thenDragTo: article.coordinate(withNormalizedOffset: CGVector(dx: 0.36, dy: 0.5)))
         capture("StarSwipe")
-        app.buttons["加星标"].firstMatch.tap()
+        app.buttons["星标"].firstMatch.tap()
         XCTAssertEqual(article.value as? String, "未读，已加星标")
         article.tap()
         XCTAssertTrue(app.staticTexts["清晨，灯塔熄灭了。"].waitForExistence(timeout: 5))
@@ -617,7 +686,13 @@ final class ReaderTests: XCTestCase {
         capture("ReaderArticle")
         app.navigationBars.buttons.firstMatch.tap()
         XCTAssertTrue(second.waitForExistence(timeout: 5))
-        XCTAssertFalse(article.exists)
+        XCTAssertEqual(article.value as? String, "已读，已加星标")
+        XCTAssertLessThan(article.frame.minY, second.frame.minY)
+        let start = article.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
+        start.press(forDuration: 0.1, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(article.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(second.value as? String, "未读")
         second.tap()
         XCTAssertTrue(app.webViews.staticTexts["昨天的潮水比今天早到了五十分钟。"].firstMatch.waitForExistence(timeout: 4))
         XCTAssertEqual(app.buttons["reader.read"].value as? String, "已读")

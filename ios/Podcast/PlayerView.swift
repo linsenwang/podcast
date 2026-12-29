@@ -1045,6 +1045,10 @@ struct SettingsSections: View {
         }
         .onAppear(perform: updateRates)
         .onChange(of: library.history.playback.speeds) { _ in updateRates() }
+        Section("滑动操作") {
+            NavigationLink("阅读滑动操作") { SwipeSettings("阅读滑动操作", for: ReaderSwipeAction.self) }
+            NavigationLink("播客滑动操作") { SwipeSettings("播客滑动操作", for: EpisodeSwipeAction.self) }
+        }
         Section {
             Toggle("自动下载最新单集", isOn: $library.downloadLatest)
             if library.downloadLatest {

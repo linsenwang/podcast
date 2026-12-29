@@ -573,7 +573,7 @@ private struct PinnedView: View {
     var body: some View {
         List {
             if library.pinnedEpisodes.isEmpty {
-                Placeholder(symbol: "pin", title: "还没有置顶单集", detail: "在单集上向右滑动，轻点「置顶」。")
+                Placeholder(symbol: "pin", title: "还没有置顶单集", detail: "长按单集，轻点「置顶」。")
                     .listRowSeparator(.hidden)
             }
             PagedRows(items: library.pinnedEpisodes[...], insets: TimelineLayout.insets) { episode in
@@ -772,6 +772,7 @@ private struct EpisodesView: View {
     var feed: Feed?
     @AppStorage("hideFinished") private var hideFinished = true
     @AppStorage("collapsePins") private var collapsed = false
+    @AppStorage(EpisodeSwipeAction.key) private var swipes = EpisodeSwipeAction.defaults
     @State private var done = false
     @State private var query = ""
 
@@ -849,7 +850,7 @@ private struct EpisodesView: View {
     }
 
     private func row(_ episode: Episode) -> some View {
-        EpisodeRow(episode: episode, feed: feed?.id, onHome: feed == nil, search: search)
+        EpisodeRow(episode: episode, feed: feed?.id, swipes: feed == nil ? swipes : EpisodeSwipeAction.library, search: search)
     }
 
     @ViewBuilder private var emptyState: some View {
@@ -1083,14 +1084,48 @@ private struct ActiveEpisode<Content: View>: View {
     var body: some View { content(now.state) }
 }
 
+enum EpisodeSwipeAction: String, SwipeChoice {
+    static let key = "podcast.swipeActions"
+    static let defaults = SwipeLayout<Self>(left: [.completeShow, .download, .pin], right: [.done, .next])
+    static let library = SwipeLayout<Self>(left: [.remove, .download, .pin], right: [.done, .favorite])
+
+    case done, next, completeShow, pin, download, remove, favorite, none
+
+    func label(active: Bool) -> Label<Text, Image> {
+        switch self {
+        case .done: return SwipeLabels.single("听", active: active)
+        case .next: return Label("下一个播放", systemImage: "text.insert")
+        case .completeShow: return SwipeLabels.all("听")
+        case .pin: return SwipeLabels.toggle("置顶", symbol: "pin", active: active)
+        case .download: return Label("下载", systemImage: "arrow.down.circle.fill")
+        case .remove: return Label("移除下载", systemImage: "trash.fill")
+        case .favorite: return SwipeLabels.toggle("收藏", symbol: "heart", active: active)
+        case .none: return Label("无", systemImage: "minus.circle")
+        }
+    }
+
+    var defaultColor: Color {
+        switch self {
+        case .done, .download: return .podcast
+        case .next: return .purple
+        case .completeShow: return .green
+        case .pin: return .orange
+        case .remove: return .red
+        case .favorite: return .pink
+        case .none: return .secondary
+        }
+    }
+}
+
 private struct EpisodeRow: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var downloads: Downloads
+    @Environment(\.pendingShowCompletion) private var pendingCompletion
     let episode: Episode
     var feed: String?
     var offline = false
     var pinsOnly = false
-    var onHome = false
+    var swipes = EpisodeSwipeAction.library
     var favoritesOnly = false
     var latest = false
     var search = ""
@@ -1176,36 +1211,63 @@ private struct EpisodeRow: View {
             }
         }
         .contextMenu { EpisodeActions(episode: episode) }
-        .swipeActions(edge: .leading, allowsFullSwipe: false) {
-            if let item {
-                Button(role: .destructive) { library.remove(item) } label: {
-                    Label(item.ready || item.error != nil ? "移除" : "取消下载", systemImage: item.ready || item.error != nil ? "trash" : "xmark.circle")
-                }.tint(.red)
-            }
-            if item == nil || item?.error != nil {
-                Button { library.download(episode) } label: {
-                    Label(item == nil ? "下载" : "重试", systemImage: "arrow.down.circle")
-                }.tint(.podcast)
-            }
-            Button { library.togglePin(episode) } label: {
-                Label(library.pinned(episode) ? "取消置顶" : "置顶", systemImage: library.pinned(episode) ? "pin.slash.fill" : "pin.fill")
-            }.tint(.orange)
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            swipeButtons(swipes.left, item: item, finished: finished)
         }
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button { library.toggleDone(episode) } label: {
-                Label(finished ? "撤销完播" : "已完播", systemImage: finished ? "arrow.uturn.backward" : "checkmark")
-            }.tint(.green)
-            if onHome {
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            swipeButtons(swipes.right, item: item, finished: finished)
+        }
+    }
+
+    private func swipeButtons(_ actions: [SwipeSlot<EpisodeSwipeAction>], item: Download?, finished: Bool) -> some View {
+        ForEach(actions.indices, id: \.self) { index in
+            let slot = actions[index]
+            let action = slot.action
+            switch action {
+            case .completeShow:
+                if let show = library.feed(id: episode.feed), let pendingCompletion {
+                    Button { pendingCompletion.wrappedValue = show } label: {
+                        action.label
+                    }.tint(slot.color).disabled(library.unfinishedCount(show) == 0)
+                }
+            case .download:
+                if item == nil || item?.error != nil {
+                    Button { library.download(episode) } label: {
+                        item == nil ? action.label : Label("重试", systemImage: "arrow.clockwise.circle.fill")
+                    }.tint(slot.color)
+                } else if let item, !item.ready {
+                    Button(role: .destructive) { library.remove(item) } label: {
+                        Label("取消下载", systemImage: "xmark.circle.fill")
+                    }.tint(slot.tint.color(default: .red))
+                }
+            case .remove:
+                if let item, item.ready || item.error != nil {
+                    Button(role: .destructive) { library.remove(item) } label: {
+                        item.ready ? action.label : Label("移除任务", systemImage: "trash.fill")
+                    }.tint(slot.color)
+                }
+            case .pin:
+                let pinned = library.pinned(episode)
+                Button { library.togglePin(episode) } label: {
+                    action.label(active: pinned)
+                }.tint(slot.color)
+            case .done:
+                Button { library.toggleDone(episode) } label: {
+                    action.label(active: finished)
+                }.tint(slot.color)
+            case .next:
                 if library.canEnqueue(episode: episode) {
                     Button { library.enqueue(episode, next: true) } label: {
-                        Label("下一个播放", systemImage: "text.insert")
-                    }.tint(.podcast)
+                        action.label
+                    }.tint(slot.color)
                 }
-            } else {
+            case .favorite:
+                let favorite = library.favorite(episode)
                 Button { library.toggleFavorite(episode) } label: {
-                    Label(library.favorite(episode) ? "取消收藏" : "收藏",
-                          systemImage: library.favorite(episode) ? "heart.slash.fill" : "heart.fill")
-                }.tint(.pink)
+                    action.label(active: favorite)
+                }.tint(slot.color)
+            case .none:
+                EmptyView()
             }
         }
     }
@@ -1282,7 +1344,7 @@ private struct OfflineView: View {
         List {
             if downloads.items.isEmpty {
                 Placeholder(symbol: "arrow.down.circle", title: "还没有下载",
-                            detail: "在单集上向右滑动，轻点「下载」即可离线收听。").listRowSeparator(.hidden)
+                            detail: "长按单集，轻点「下载单集」即可离线收听。").listRowSeparator(.hidden)
             }
             if !other.isEmpty {
                 Section("下载任务 \(other.count)") {

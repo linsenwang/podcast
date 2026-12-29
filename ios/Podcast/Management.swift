@@ -28,7 +28,7 @@ private struct Dashboard: Decodable, Equatable {
 }
 
 struct Management: View {
-    static let title = "设置与管理"
+    static let title = "设置"
 
     @EnvironmentObject private var library: Library
     @Environment(\.scenePhase) private var phase

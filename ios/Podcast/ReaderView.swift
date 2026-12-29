@@ -11,20 +11,20 @@ struct ReaderHome: View {
     var body: some View {
         let calendar = Calendar.current
         let today = store.articles(on: day, calendar: calendar)
-        let unread = today.filter { !$0.isRead }
-        let filtering = onlyUnread && !unread.isEmpty
-        ReaderResults(store: store, articles: filtering ? unread : today,
-                      search: "", showMarkAll: true, today: true)
+        let hasUnread = today.contains { !$0.isRead }
+        let filtering = onlyUnread && hasUnread
+        ReaderResults(store: store, articles: today,
+                      search: "", showMarkAll: true, today: true, hideRead: filtering)
             .navigationTitle("阅读").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     TimelineFilter(active: filtering) { onlyUnread.toggle() }
                         .accessibilityLabel(filtering ? "显示今天全部文章" : "只显示今天未读文章")
                         .accessibilityIdentifier("reader.todayFilter")
-                        .disabled(unread.isEmpty)
+                        .disabled(!hasUnread)
                 }
             }
-            .onChange(of: unread.isEmpty) { if $0 { onlyUnread = true } }
+            .onChange(of: hasUnread) { if !$0 { onlyUnread = true } }
             .onChange(of: calendar.startOfDay(for: day)) { _ in onlyUnread = true }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.significantTimeChangeNotification)) { _ in
                 day = Date()
@@ -368,21 +368,22 @@ private struct MarkFeedReadButtons: View {
     let store: ReaderStore
     let feed: ReaderFeed
     var author: String?
+    let markRead: ([ReaderArticle]) -> Void
 
     var body: some View {
-        Button { store.markRead(feed.articles(by: author)) } label: {
+        Button { markRead(feed.articles(by: author)) } label: {
             Label("已读「\((author ?? feed.title).displayText)」", systemImage: "checkmark.circle")
         }
         .accessibilityIdentifier("reader.markFeedRead")
 
         if author != nil {
-            Button { store.markRead(feed.articles) } label: {
+            Button { markRead(feed.articles) } label: {
                 Label("已读「\(feed.title.displayText)」", systemImage: "tray.full")
             }
             .accessibilityIdentifier("reader.markParentRead")
         } else if let folder = feed.folder, !folder.isEmpty {
             Button {
-                store.markRead(store.feeds.filter { $0.folder == folder }.flatMap(\.articles))
+                markRead(store.feeds.filter { $0.folder == folder }.flatMap(\.articles))
             } label: {
                 Label("已读「\(folder.displayText)」", systemImage: "folder")
             }
@@ -471,7 +472,7 @@ private struct ReaderSources: View {
             }.frame(minHeight: 32).padding(.leading, indented ? 16 : 0)
         }
         .contextMenu {
-            MarkFeedReadButtons(store: store, feed: feed)
+            MarkFeedReadButtons(store: store, feed: feed, markRead: store.markRead)
             if let address = feed.sourceURL ?? (feed.remoteID == nil ? feed.url : nil) {
                 Button { UIPasteboard.general.url = address } label: {
                     Label("复制订阅地址", systemImage: "doc.on.doc")
@@ -554,7 +555,39 @@ private struct ReaderTimeline: View {
     }
 }
 
+enum ReaderSwipeAction: String, SwipeChoice {
+    static let key = "reader.swipeActions"
+    static let defaults = SwipeLayout<Self>(left: [.star], right: [.read])
+
+    case read, star, viewAll, markFeed, copyLink, none
+
+    func label(active: Bool) -> Label<Text, Image> {
+        switch self {
+        case .read: return SwipeLabels.single("读", active: active)
+        case .star: return SwipeLabels.toggle("星标", symbol: "star", active: active)
+        case .viewAll: return Label("查看全部", systemImage: "list.bullet")
+        case .markFeed: return SwipeLabels.all("读")
+        case .copyLink: return Label("复制链接", systemImage: "link")
+        case .none: return Label("无", systemImage: "minus.circle")
+        }
+    }
+
+    var defaultColor: Color {
+        switch self {
+        case .read: return .podcast
+        case .star: return .yellow
+        case .viewAll: return .indigo
+        case .markFeed: return .green
+        case .copyLink: return .teal
+        case .none: return .secondary
+        }
+    }
+}
+
 struct ReaderResults: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(ReaderSwipeAction.key) private var swipes = ReaderSwipeAction.defaults
+    @State private var markingRead: (feed: ReaderFeed, author: String?)?
     @ObservedObject var store: ReaderStore
     let articles: [ReaderArticle]
     let search: String
@@ -568,6 +601,8 @@ struct ReaderResults: View {
     var author: String?
     @State private var matches: (query: ArticleSearch, offsets: [Int])?
     @State private var selected: ReaderArticle?
+    // 当前列表中刚读过或手动标为已读的文章保留到刷新，状态和计数立即更新。
+    @State private var retainedIDs: Set<ReaderArticle.ID> = []
     @State private var selectedSource: (url: URL, author: String?)?
 
     var body: some View {
@@ -602,6 +637,13 @@ struct ReaderResults: View {
             }
         }
         .listStyle(.plain)
+        .animation(reduceMotion || searching ? nil : .easeInOut(duration: 0.25), value: visible.count)
+        .confirmationDialog("将「\((markingRead?.author ?? markingRead?.feed.title ?? "").displayText)」的所有文章标为已读？",
+                            isPresented: Binding(get: { markingRead != nil }, set: { if !$0 { markingRead = nil } }),
+                            titleVisibility: .visible, presenting: markingRead) { target in
+            Button("全部标为已读") { markRead(target.feed.articles(by: target.author)) }
+            Button("取消", role: .cancel) {}
+        }
         .task(id: query) {
             guard searching else { return }
             do {
@@ -612,13 +654,19 @@ struct ReaderResults: View {
                 matches = (query, offsets)
             } catch { return }
         }
-        .refreshable { await store.refresh() }
+        .refreshable {
+            let retainedBeforeRefresh = retainedIDs
+            await store.refresh()
+            retainedIDs.subtract(retainedBeforeRefresh)
+        }
+        .onChange(of: hideRead) { _ in retainedIDs.removeAll() }
+        .onChange(of: search) { _ in retainedIDs.removeAll() }
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
                 if showMarkAll { markAllButton(visible) }
             }
         }
-        // 打开未读文章时该行会从列表移除，详情的导航状态需独立于行。
+        // 刷新或切换筛选时，详情的导航状态独立于列表行。
         .background {
             NavigationLink(isActive: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
                 if let selected { ReaderDetail(snapshot: selected, store: store) }
@@ -640,7 +688,9 @@ struct ReaderResults: View {
             articles.indices.contains($0) ? articles[$0] : nil
         }
         guard starredOnly || hideRead else { return source }
-        return source.filter { (!starredOnly || $0.isStarred) && (!hideRead || !$0.isRead) }
+        return source.filter {
+            (!starredOnly || $0.isStarred) && (!hideRead || !$0.isRead || retainedIDs.contains($0.id))
+        }
     }
 
     private func rows(_ articles: [ReaderArticle], feeds: [URL: ReaderFeed]) -> some View {
@@ -649,9 +699,16 @@ struct ReaderResults: View {
         }.id(search)
     }
 
+    private func markRead(_ articles: [ReaderArticle]) {
+        if hideRead {
+            retainedIDs.formUnion(articles.lazy.filter { !$0.isRead }.map(\.id))
+        }
+        store.markRead(articles)
+    }
+
     private func markAllButton(_ articles: [ReaderArticle]) -> some View {
         let hasUnread = articles.contains { !$0.isRead }
-        return Button { store.markRead(articles) } label: {
+        return Button { markRead(articles) } label: {
             Image(systemName: "checkmark.circle")
                 .foregroundStyle(Color.control(active: hasUnread))
         }
@@ -662,7 +719,10 @@ struct ReaderResults: View {
     // 固定缩略图列宽，让无图文章和图片加载前后的标题保持对齐。
     private func articleRow(_ article: ReaderArticle, feed: ReaderFeed?) -> some View {
         let source = feed?.title ?? article.feedURL.host ?? ""
-        return Button { selected = article } label: {
+        return Button {
+            if hideRead { retainedIDs.insert(article.id) }
+            selected = article
+        } label: {
             HStack(alignment: .top, spacing: TimelineLayout.textSpacing) {
                 TimelineCover(dot: article.isRead ? nil : "未读", starred: article.isStarred) {
                     ReaderThumbnail(article: article, source: source, iconURL: feed?.iconURL)
@@ -683,30 +743,72 @@ struct ReaderResults: View {
         .accessibilityLabel("\(article.title)，\(source)")
         .accessibilityValue((article.isRead ? "已读" : "未读") + (article.isStarred ? "，已加星标" : ""))
         .contextMenu {
-            readButton(article)
-            starButton(article)
+            Button { toggleRead(article) } label: {
+                Label(article.isRead ? "标为未读" : "标为已读", systemImage: article.isRead ? "circle.fill" : "checkmark.circle")
+            }
+            Button { store.toggleStar(article) } label: {
+                Label(article.isStarred ? "取消星标" : "加星标", systemImage: article.isStarred ? "star.slash" : "star")
+            }
             if let feed {
                 Divider()
                 let author = feed.timelineAuthor(for: article)
                 Button { selectedSource = (feed.url, author) } label: {
                     Label("查看全部", systemImage: "list.bullet")
                 }.accessibilityIdentifier("reader.viewAll")
-                MarkFeedReadButtons(store: store, feed: feed, author: author)
+                MarkFeedReadButtons(store: store, feed: feed, author: author, markRead: markRead)
             }
         }
-        .swipeActions(edge: .leading) { starButton(article).tint(.yellow) }
-        .swipeActions(edge: .trailing) { readButton(article).tint(.podcast) }
-    }
-
-    private func readButton(_ article: ReaderArticle) -> some View {
-        Button { store.toggleRead(article) } label: {
-            Label(article.isRead ? "标为未读" : "标为已读", systemImage: article.isRead ? "circle.fill" : "checkmark.circle")
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+            swipeButtons(swipes.left, article: article, feed: feed)
+        }
+        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+            swipeButtons(swipes.right, article: article, feed: feed)
         }
     }
 
-    private func starButton(_ article: ReaderArticle) -> some View {
-        Button { store.toggleStar(article) } label: {
-            Label(article.isStarred ? "取消星标" : "加星标", systemImage: article.isStarred ? "star.slash" : "star")
+    private func swipeButtons(_ slots: [SwipeSlot<ReaderSwipeAction>], article: ReaderArticle,
+                              feed: ReaderFeed?) -> some View {
+        ForEach(slots.indices, id: \.self) { index in
+            let slot = slots[index]
+            switch slot.action {
+            case .read:
+                Button { toggleRead(article) } label: {
+                    slot.action.label(active: article.isRead)
+                }.tint(slot.color)
+            case .star:
+                Button { store.toggleStar(article) } label: {
+                    slot.action.label(active: article.isStarred)
+                }.tint(slot.color)
+            case .viewAll:
+                if let feed {
+                    Button { selectedSource = (feed.url, feed.timelineAuthor(for: article)) } label: {
+                        slot.action.label
+                    }.tint(slot.color)
+                }
+            case .markFeed:
+                if let feed {
+                    Button { markingRead = (feed, feed.timelineAuthor(for: article)) } label: {
+                        slot.action.label
+                    }.tint(slot.color)
+                }
+            case .copyLink:
+                if let url = article.link {
+                    Button { UIPasteboard.general.url = url } label: {
+                        slot.action.label
+                    }.tint(slot.color)
+                }
+            case .none:
+                EmptyView()
+            }
+        }
+    }
+
+    private func toggleRead(_ article: ReaderArticle) {
+        if article.isRead {
+            retainedIDs.remove(article.id)
+            store.toggleRead(article)
+        } else {
+            markRead([article])
         }
     }
 }
