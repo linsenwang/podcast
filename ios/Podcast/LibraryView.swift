@@ -554,8 +554,110 @@ private struct ShowGrid: View {
     }
 }
 
+// 探针所在的行可能被回收，只弱引用列表本身。
+final class ScrollIndicatorTarget {
+    weak var scroll: UIScrollView?
+}
+
+struct ScrollIndicatorProbe: UIViewRepresentable {
+    final class Probe: UIView {
+        weak var target: ScrollIndicatorTarget?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            guard window != nil else { return }
+            var ancestor = superview
+            while let view = ancestor {
+                if let scroll = view as? UIScrollView {
+                    target?.scroll = scroll
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+    }
+
+    let target: ScrollIndicatorTarget
+    func makeUIView(context: Context) -> Probe {
+        let probe = Probe()
+        probe.target = target
+        return probe
+    }
+    func updateUIView(_ view: Probe, context: Context) {}
+}
+
+// 让滚动条的拖动区域独立于行的长按菜单，不必缩进整张列表。
+struct ScrollIndicatorHandle: View {
+    let target: ScrollIndicatorTarget
+    @GestureState private var grip: CGFloat?
+
+    var body: some View {
+        GeometryReader { geometry in
+            Color.clear.contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    .updating($grip) { value, grip, _ in
+                        guard let scroll = target.scroll else { return }
+                        let insets = scroll.adjustedContentInset
+                        let height = scroll.bounds.height - insets.top - insets.bottom
+                        let range = scroll.contentSize.height - height
+                        let track = geometry.size.height
+                        guard height > 0, range > 0, track > 38 else { return }
+                        let thumb = max(38, track * height / scroll.contentSize.height)
+                        let travel = track - thumb
+                        if grip == nil {
+                            let fraction = (scroll.contentOffset.y + insets.top) / range
+                            grip = min(thumb, max(0, value.startLocation.y - fraction * travel))
+                        }
+                        // 列表和网格的高度会随内容加载改变，用当前内容高度换算。
+                        let fraction = min(1, max(0, (value.location.y - (grip ?? 0)) / travel))
+                        scroll.contentOffset.y = fraction * range - insets.top
+                        scroll.flashScrollIndicators()
+                    })
+        }
+        .frame(width: 14)
+        .accessibilityHidden(true)
+    }
+}
+
+private enum TimelineScrollTarget: EnvironmentKey {
+    static let defaultValue: ScrollIndicatorTarget? = nil
+}
+
+private extension EnvironmentValues {
+    var timelineScrollTarget: ScrollIndicatorTarget? {
+        get { self[TimelineScrollTarget.self] }
+        set { self[TimelineScrollTarget.self] = newValue }
+    }
+}
+
+struct TimelineList: ViewModifier {
+    @State private var target = ScrollIndicatorTarget()
+
+    func body(content: Content) -> some View {
+        content
+            .listStyle(.plain)
+            .environment(\.timelineScrollTarget, target)
+            .overlay(alignment: .trailing) { ScrollIndicatorHandle(target: target) }
+            .onDisappear(perform: closeSwipeActions)
+    }
+
+    private func closeSwipeActions() {
+        // 仅重置已侧滑的行，保留列表的滚动位置和其余行的状态。
+        if let list = target.scroll as? UICollectionView {
+            let paths = list.visibleCells.filter { $0.configurationState.isSwiped }
+                .compactMap { list.indexPath(for: $0) }
+            if !paths.isEmpty {
+                UIView.performWithoutAnimation { list.reloadItems(at: paths) }
+            }
+        } else if let table = target.scroll as? UITableView {
+            table.setEditing(false, animated: false)
+        }
+    }
+}
+
 // 把完整列表交给系统计算滚动条范围，每项固定一行，让 List 按需创建行视图。
 struct ListRows<Item: Identifiable, Row: View>: View {
+    @Environment(\.timelineScrollTarget) private var target
     let items: ArraySlice<Item>
     var insets: EdgeInsets? = nil
     var hideLastSeparator = false
@@ -564,6 +666,11 @@ struct ListRows<Item: Identifiable, Row: View>: View {
     var body: some View {
         ForEach(items) { item in
             VStack(spacing: 0) { row(item) }
+                .background {
+                    if let target, item.id == items.first?.id {
+                        ScrollIndicatorProbe(target: target).allowsHitTesting(false)
+                    }
+                }
                 .listRowInsets(insets)
                 .firstListRow(item.id == items.first?.id)
                 .alignSeparatorToContent(insets: insets, hideBottom: hideLastSeparator && item.id == items.last?.id)
@@ -582,7 +689,7 @@ private struct FavoritesView: View {
             ListRows(items: library.favorites[...], insets: TimelineLayout.insets) { episode in
                 EpisodeRow(episode: episode, favoritesOnly: true)
             }
-        }.scrollableList().reservingMiniPlayer().navigationTitle("收藏")
+        }.modifier(TimelineList()).reservingMiniPlayer().navigationTitle("收藏")
     }
 }
 
@@ -597,7 +704,7 @@ private struct PinnedView: View {
             ListRows(items: library.pinnedEpisodes[...], insets: TimelineLayout.insets) { episode in
                 EpisodeRow(episode: episode, pinsOnly: true)
             }
-        }.scrollableList().reservingMiniPlayer().navigationTitle("置顶")
+        }.modifier(TimelineList()).reservingMiniPlayer().navigationTitle("置顶")
         .toolbar {
             if library.hasFinishedPins {
                 Button("取消已完播置顶") { library.unpinFinished() }
@@ -618,7 +725,7 @@ private struct LatestView: View {
                 EpisodeRow(episode: episode, latest: true)
             }
         }
-        .scrollableList().reservingMiniPlayer().navigationTitle("最新单集")
+        .modifier(TimelineList()).reservingMiniPlayer().navigationTitle("最新单集")
         .refreshable { await library.refresh() }
     }
 }
@@ -701,7 +808,8 @@ enum TimelineLayout {
         if #available(iOS 17, *) { return 14 }
         return 0
     }
-    static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin - indicatorMargin)
+    // 右侧留白放在行内。缩进整个列表会让系统把侧滑按钮绘成圆角。
+    static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin)
 }
 
 struct TimelineText<Metadata: View>: View {
@@ -849,7 +957,7 @@ private struct EpisodesView: View {
                 .id(search)
             if episodes.isEmpty { emptyState.listRowSeparator(.hidden) }
         }
-        .scrollableList()
+        .modifier(TimelineList())
         .reservingMiniPlayer()
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await library.refresh() }
@@ -1382,7 +1490,7 @@ private struct OfflineView: View {
                     }
                 }
             }
-        }.scrollableList().reservingMiniPlayer().navigationTitle("已下载")
+        }.modifier(TimelineList()).reservingMiniPlayer().navigationTitle("已下载")
             .background { ManagementLink(active: $management) }
             .refreshable { await library.refresh() }
             .toolbar {

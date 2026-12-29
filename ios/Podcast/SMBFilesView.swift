@@ -451,62 +451,11 @@ private struct SMBColumn: RandomAccessCollection {
     }
 }
 
-// 在滚动内容中取得目录自己的 UIScrollView，拖动条则固定在可视区域右侧，
-// 避免与目录的下拉刷新、文件点击以及底部计数争抢手势。
-private struct DirectoryScrollTarget: UIViewRepresentable {
-    final class Probe: UIView {
-        var scroll: UIScrollView? {
-            var ancestor = superview
-            while let view = ancestor {
-                if let scroll = view as? UIScrollView { return scroll }
-                ancestor = view.superview
-            }
-            return nil
-        }
-    }
-
-    let probe: Probe
-    func makeUIView(context: Context) -> Probe { probe }
-    func updateUIView(_ view: Probe, context: Context) {}
-}
-
-private struct DirectoryScrollHandle: View {
-    let probe: DirectoryScrollTarget.Probe
-    @GestureState private var grip: CGFloat?
-
-    var body: some View {
-        GeometryReader { geometry in
-            Color.clear.contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0)
-                    .updating($grip) { value, grip, _ in
-                        guard let scroll = probe.scroll else { return }
-                        let insets = scroll.adjustedContentInset
-                        let height = scroll.bounds.height - insets.top - insets.bottom
-                        let range = scroll.contentSize.height - height
-                        let track = geometry.size.height
-                        guard height > 0, range > 0, track > 38 else { return }
-                        let thumb = max(38, track * height / scroll.contentSize.height)
-                        let travel = track - thumb
-                        if grip == nil {
-                            let fraction = (scroll.contentOffset.y + insets.top) / range
-                            grip = min(thumb, max(0, value.startLocation.y - fraction * travel))
-                        }
-                        // 原比例网格的高度会随缩略图加载改变，用当前内容高度换算。
-                        let fraction = min(1, max(0, (value.location.y - (grip ?? 0)) / travel))
-                        scroll.contentOffset.y = fraction * range - insets.top
-                        scroll.flashScrollIndicators()
-                    })
-        }
-        .frame(width: 14)
-        .accessibilityHidden(true)
-    }
-}
-
 private struct SMBDirectory: View {
     let folder: SMBFolder
     @State private var entries: [SMBEntry]?
     @State private var listing: SMBListing?
-    @State private var scrollProbe = DirectoryScrollTarget.Probe()
+    @State private var scrollTarget = ScrollIndicatorTarget()
     @State private var errorText: String?
     @State private var search = ""
     @State private var selected: SMBEntry?
@@ -567,13 +516,13 @@ private struct SMBDirectory: View {
                         }
                     }
                 }.buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 10)
-                    .background { DirectoryScrollTarget(probe: scrollProbe).allowsHitTesting(false) }
+                    .background { ScrollIndicatorProbe(target: scrollTarget).allowsHitTesting(false) }
                 Text("\(visible.count) 项").font(.footnote).foregroundColor(.secondary).padding(.vertical)
             }
         }
         .frame(maxWidth: .infinity)
         .overlay(alignment: .trailing) {
-            if !visible.isEmpty, errorText == nil { DirectoryScrollHandle(probe: scrollProbe) }
+            if !visible.isEmpty, errorText == nil { ScrollIndicatorHandle(target: scrollTarget) }
         }
         .navigationTitle(folder.title).navigationBarTitleDisplayMode(.inline)
         .searchable(text: $search, prompt: "搜索当前文件夹")

@@ -379,7 +379,16 @@ final class OfflineTests: XCTestCase {
     func testScrollIndicatorReachesPastFirstPage() throws {
         let (app, feed) = try launchLongSeries(count: 160)
         app.dragScrollIndicatorToBottom(title: "播客")
-        XCTAssertTrue(app.buttons["episode.\(feed)/159"].isHittable)
+        let last = app.buttons["episode.\(feed)/159"]
+        XCTAssertTrue(last.isHittable)
+        let y = last.frame.minY
+        last.swipeRow(right: false)
+        XCTAssertTrue(app.buttons["已听"].waitForExistence(timeout: 3))
+        app.tabBars.buttons["阅读"].tap()
+        app.tabBars.buttons["播客"].tap()
+        XCTAssertFalse(app.buttons["已听"].exists)
+        XCTAssertTrue(last.isHittable)
+        XCTAssertEqual(last.frame.minY, y, accuracy: 2)
     }
 
     @MainActor
@@ -1243,6 +1252,27 @@ final class OfflineTests: XCTestCase {
         XCTAssertTrue(rows.allSatisfy { !$0.label.contains("已完播") })
         XCTAssertTrue(rows[0].label.contains("已下载"))
         removeDownload(rows[0], in: app)
+    }
+
+    @MainActor
+    func testSwipeButtonsReachListEdges() throws {
+        let (app, rows) = try launchSeries()
+        let row = rows[1]
+        for right in [true, false] {
+            row.swipeRow(right: right)
+            let outer = app.buttons[right ? "全部已听" : "已听"]
+            XCTAssertTrue(outer.waitForExistence(timeout: 3))
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = right ? "LeadingActions" : "TrailingActions"
+            shot.lifetime = .keepAlways
+            add(shot)
+            XCTAssertEqual(right ? outer.frame.minX : outer.frame.maxX,
+                           right ? app.frame.minX : app.frame.maxX, accuracy: 1)
+            app.tabBars.buttons["阅读"].tap()
+            app.tabBars.buttons["播客"].tap()
+            XCTAssertTrue(outer.waitForNonExistence(timeout: 3))
+            XCTAssertEqual(row.frame.minX, app.frame.minX, accuracy: 1)
+        }
     }
 
     @MainActor

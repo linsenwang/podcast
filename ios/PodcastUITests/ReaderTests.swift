@@ -213,7 +213,23 @@ final class ReaderTests: XCTestCase {
         app.tabBars.buttons["阅读"].tap()
         XCTAssertTrue(app.navigationBars["阅读"].waitForExistence(timeout: 5))
         app.dragScrollIndicatorToBottom(title: "阅读")
-        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "沿岸记录第0篇")).firstMatch.isHittable)
+        let last = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "沿岸记录第0篇")).firstMatch
+        XCTAssertTrue(last.isHittable)
+        let y = last.frame.minY
+        last.swipeRow(right: false)
+        let action = app.buttons["已读"]
+        XCTAssertTrue(action.waitForExistence(timeout: 3))
+        XCTAssertEqual(action.frame.maxX, app.frame.maxX, accuracy: 1)
+        app.tabBars.buttons["播客"].tap()
+        app.tabBars.buttons["阅读"].tap()
+        XCTAssertTrue(action.waitForNonExistence(timeout: 3))
+        XCTAssertEqual(last.frame.minY, y, accuracy: 2)
+        last.tap()
+        XCTAssertTrue(app.navigationBars.buttons["reader.read"].waitForExistence(timeout: 5))
+        app.navigationBars.buttons.firstMatch.tap()
+        XCTAssertTrue(last.waitForExistence(timeout: 5) && last.isHittable)
+        XCTAssertEqual(last.value as? String, "已读")
+        XCTAssertFalse(action.exists)
     }
 
     @MainActor
@@ -248,7 +264,9 @@ final class ReaderTests: XCTestCase {
         XCTAssertTrue(app.buttons["已读"].exists)
         XCTAssertTrue(app.buttons["全部已读"].exists)
         capture("ReaderSwipeMarks")
-        article.tap()
+        app.tabBars.buttons["播客"].tap()
+        app.tabBars.buttons["阅读"].tap()
+        XCTAssertTrue(app.buttons["全部已读"].waitForNonExistence(timeout: 3))
         article.swipeRow(right: true, full: true)
         XCTAssertEqual(article.value as? String, "未读，已加星标")
         article.swipeRow(right: false, full: true)

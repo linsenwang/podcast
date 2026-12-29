@@ -656,7 +656,7 @@ struct ReaderResults: View {
                 rows(visible, feeds: feeds)
             }
         }
-        .scrollableList()
+        .modifier(TimelineList())
         .animation(reduceMotion || searching ? nil : .easeInOut(duration: 0.25), value: visible.count)
         .confirmationDialog("将「\((markingRead?.author ?? markingRead?.feed.title ?? "").displayText)」的所有文章标为已读？",
                             isPresented: Binding(get: { markingRead != nil }, set: { if !$0 { markingRead = nil } }),
