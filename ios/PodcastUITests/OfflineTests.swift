@@ -159,7 +159,9 @@ final class OfflineTests: XCTestCase {
         XCTAssertTrue(setting.waitForExistence(timeout: 5))
         XCTAssertEqual(setting.value as? String, initial == "1" ? "0" : "1")
         app.navigationBars.buttons["完成"].tap()
-        app.tabBars.buttons["管理"].tap()
+        XCTAssertFalse(app.tabBars.buttons["管理"].exists)
+        app.navigationBars.buttons["筛选与设置"].tap()
+        app.buttons["管理"].tap()
         XCTAssertTrue(setting.waitForExistence(timeout: 5))
         XCTAssertTrue(setting.isHittable)
         XCTAssertEqual(setting.value as? String, initial == "1" ? "0" : "1")
@@ -169,7 +171,7 @@ final class OfflineTests: XCTestCase {
         add(management)
         setting.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(setting.value as? String, initial)
-        app.tabBars.buttons["首页"].tap()
+        app.navigationBars["管理"].buttons.firstMatch.tap()
         rows[0].tap()
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5))
         let current = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -182,7 +184,9 @@ final class OfflineTests: XCTestCase {
     @MainActor
     func testVolumeBoostRequiresMixing() throws {
         let (app, _) = try launchSeries()
-        app.tabBars.buttons["管理"].tap()
+        XCTAssertFalse(app.tabBars.buttons["管理"].exists)
+        app.navigationBars.buttons["筛选与设置"].tap()
+        app.buttons["管理"].tap()
         let mixing = app.switches["同时播放"].firstMatch
         let volume = app.sliders["播客音量"]
         let reset = app.buttons["重设播客音量为 100%"]
@@ -232,7 +236,7 @@ final class OfflineTests: XCTestCase {
         app.buttons["暂停"].tap()
         let player = app.buttons["展开播放器，海边散步第0集"]
         let frame = player.frame
-        for tab in ["资料库", "管理", "首页"] {
+        for tab in ["资料库", "文件", "首页"] {
             app.tabBars.buttons[tab].tap()
             XCTAssertTrue(player.isHittable)
             XCTAssertEqual(player.frame, frame)
@@ -926,12 +930,8 @@ final class OfflineTests: XCTestCase {
         app.buttons[oldest ? "最早更新" : "最近更新"].tap()
         XCTAssertTrue(app.buttons[oldest ? "最近更新" : "最早更新"].exists)
         XCTAssertFalse(app.tabBars.buttons["搜索"].exists)
-        let search = app.searchFields["节目或单集"]
-        XCTAssertTrue(search.waitForExistence(timeout: 5))
-        search.tap()
-        search.typeText("测试\n")
-        XCTAssertTrue(app.buttons["episode.test/测试单集"].waitForExistence(timeout: 5))
-        app.tabBars.buttons["管理"].tap()
+        app.navigationBars.buttons["资料库选项与设置"].tap()
+        app.buttons["管理"].tap()
         XCTAssertTrue(app.navigationBars["管理"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.switches["同时播放"].firstMatch.isHittable)
         let refresh = app.buttons["抓取全部订阅"]
@@ -944,6 +944,12 @@ final class OfflineTests: XCTestCase {
         dashboard.name = "Dashboard"
         dashboard.lifetime = .keepAlways
         add(dashboard)
+        app.navigationBars["管理"].buttons.firstMatch.tap()
+        let search = app.searchFields["节目或单集"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("测试\n")
+        XCTAssertTrue(app.buttons["episode.test/测试单集"].waitForExistence(timeout: 5))
         #endif
     }
 
@@ -1109,3 +1115,25 @@ final class OfflineTests: XCTestCase {
         #endif
     }
 }
+
+#if targetEnvironment(simulator)
+extension OfflineTests {
+    @MainActor
+    func testFileBrowserLoginForm() throws {
+        let (app, _) = try launchSeries()
+        app.tabBars.buttons["文件"].tap()
+        XCTAssertTrue(app.buttons["选取文件夹"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["smb.host"].exists)
+        XCTAssertFalse(app.buttons["忘记连接"].exists)
+        app.buttons["smb.add"].tap()
+        XCTAssertTrue(app.textFields["smb.host"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.textFields["smb.share"].exists)
+        let guest = app.switches["以访客身份连接"].firstMatch
+        guest.coordinate(withNormalizedOffset: CGVector(dx: 0.91, dy: 0.5)).tap()
+        XCTAssertTrue(app.secureTextFields.firstMatch.waitForNonExistence(timeout: 4))
+        app.buttons["取消"].firstMatch.tap()
+        app.tabBars.buttons["首页"].tap()
+        XCTAssertTrue(app.navigationBars.buttons["筛选与设置"].waitForExistence(timeout: 4))
+    }
+}
+#endif

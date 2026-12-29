@@ -81,7 +81,7 @@ struct MiniPlayer: View {
     }
 }
 
-private struct AirPlay: UIViewRepresentable {
+struct AirPlay: UIViewRepresentable {
     func makeUIView(context: Context) -> AVRoutePickerView {
         let view = AVRoutePickerView()
         view.tintColor = .white.withAlphaComponent(0.68)

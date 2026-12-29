@@ -16,3 +16,6 @@ __pycache__/
 
 # xcodebuild 的本地产物，由 install.sh 重新生成
 ios/build/
+
+# 本机 SMB 地址、账号和共享名预填值
+ios/SMB.local.xcconfig

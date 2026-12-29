@@ -13,9 +13,18 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1.14</string>
+    <string>2.2.8</string>
     <key>CFBundleVersion</key>
-    <string>18</string>
+    <string>28</string>
+    <key>SMBDefaults</key>
+    <dict>
+        <key>host</key><string>$(SMB_HOST)</string>
+        <key>previousHost</key><string>$(SMB_PREVIOUS_HOST)</string>
+        <key>user</key><string>$(SMB_USERNAME)</string>
+        <key>shares</key><string>$(SMB_SHARES)</string>
+    </dict>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>连接你选择的 Mac 或其他 SMB 服务器，浏览共享文件并加载预览。</string>
     <key>UIDesignRequiresCompatibility</key>
     <true/>
     <key>PodcastServerURL</key>

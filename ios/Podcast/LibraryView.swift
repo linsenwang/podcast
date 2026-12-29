@@ -188,8 +188,8 @@ private struct LibraryTabs: View {
                     CollectionView(settings: $settings)
                 }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }
                 navigation(bottom: bottom) {
-                    Management()
-                }.tabItem { Label("管理", systemImage: "server.rack") }
+                    SMBFilesView()
+                }.tabItem { Label("文件", systemImage: "folder.fill") }
             }
             .overlay(alignment: .bottom) {
                 if let barHeight {
@@ -303,15 +303,25 @@ private struct BottomBarBackdrop: View {
     }
 }
 
+private struct ManagementLink: View {
+    @Binding var active: Bool
+
+    var body: some View {
+        NavigationLink(isActive: $active) { Management() } label: { EmptyView() }
+    }
+}
+
 private struct SettingsMenu<Options: View>: View {
     let title: String
     @Binding var settings: Bool
+    @Binding var management: Bool
     @ViewBuilder var options: () -> Options
 
     var body: some View {
         Menu {
             options()
             Divider()
+            Button { management = true } label: { menuLabel("管理", systemImage: "server.rack") }
             Button { settings = true } label: { menuLabel("设置", systemImage: "gearshape") }
         } label: {
             Image(systemName: "ellipsis")
@@ -321,6 +331,7 @@ private struct SettingsMenu<Options: View>: View {
 
 private struct CollectionView: View {
     @EnvironmentObject private var library: Library
+    @State private var management = false
     @Binding var settings: Bool
     var preparing = false
     @EnvironmentObject private var downloads: Downloads
@@ -334,10 +345,11 @@ private struct CollectionView: View {
             else { SearchResults(settings: $settings, query: query) }
         }
         .reservingMiniPlayer()
+        .background { ManagementLink(active: $management) }
         .navigationTitle("资料库").navigationBarTitleDisplayMode(.large)
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "节目或单集")
         .toolbar {
-            SettingsMenu(title: "资料库选项与设置", settings: $settings) {
+            SettingsMenu(title: "资料库选项与设置", settings: $settings, management: $management) {
                 showOrder
                 Divider()
                 Toggle(isOn: $library.downloadLatest) {
@@ -562,6 +574,7 @@ struct Placeholder: View {
 
 private struct EpisodesView: View {
     @EnvironmentObject private var library: Library
+    @State private var management = false
     @Binding var settings: Bool
     var feed: Feed?
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -610,6 +623,7 @@ private struct EpisodesView: View {
                 .onDisappear { if library.undo?.feedID == show.id { library.dismissUndo() } }
         } else {
             episodeList.navigationTitle(hideFinished ? "待收听" : "全部单集")
+                .background { ManagementLink(active: $management) }
         }
     }
 
@@ -709,7 +723,7 @@ private struct EpisodesView: View {
                 Image(systemName: "ellipsis")
             }.accessibilityLabel("筛选和排序")
         } else {
-            SettingsMenu(title: "筛选与设置", settings: $settings) {
+            SettingsMenu(title: "筛选与设置", settings: $settings, management: $management) {
                 order
                 Divider()
                 AudioMixingToggle(inMenu: true)

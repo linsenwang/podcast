@@ -1,0 +1,496 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct SMBEditor: Identifiable {
+    let id = UUID()
+    var original: SMBLogin?
+}
+
+struct SMBFilesView: View {
+    @State private var saved: [SMBLogin] = []
+    @State private var editor: SMBEditor?
+    @State private var removing: SMBLogin?
+    @State private var connecting: String?
+    @State private var picking = false
+    @State private var opened = false
+    @State private var folder: SMBFolder?
+    @State private var items: [SMBEntry]?
+    @State private var failure: String?
+
+    var body: some View {
+        List {
+            if !saved.isEmpty {
+                Section("已保存的连接") {
+                    ForEach(saved) { login in
+                        Button { reconnect(login) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "desktopcomputer").font(.title2).foregroundColor(.podcast)
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.podcast.opacity(0.1), in: RoundedRectangle(cornerRadius: 11))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(login.title).font(.headline).lineLimit(1)
+                                    Text((login.guest ? "访客" : login.user) + " · " + login.host)
+                                        .font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                if connecting == login.id { ProgressView() }
+                                else { Image(systemName: "chevron.right").font(.footnote).foregroundColor(.secondary) }
+                            }.contentShape(Rectangle()).padding(.vertical, 4)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("smb.saved." + login.title)
+                        .contextMenu {
+                            Button { editor = SMBEditor(original: login) } label: {
+                                Label("编辑连接", systemImage: "pencil")
+                            }
+                            Button(role: .destructive) { removing = login } label: {
+                                Label("忘记连接", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+            }
+            Section {
+                if saved.isEmpty {
+                    Button { editor = SMBEditor() } label: {
+                        Label("添加连接", systemImage: "plus.circle")
+                    }
+                }
+                Button { picking = true } label: {
+                    Label("选取文件夹", systemImage: "folder.badge.plus")
+                }
+            } footer: {
+                Text(saved.isEmpty ? "添加 Mac 的 SMB 共享，或从系统「文件」选取一个文件夹。" : "轻点连接即可浏览，长按可管理连接。")
+            }
+        }
+        .disabled(connecting != nil)
+        .navigationTitle("文件")
+        .reservingMiniPlayer()
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { editor = SMBEditor() } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("添加连接").accessibilityIdentifier("smb.add")
+                    .disabled(connecting != nil)
+            }
+        }
+        .onAppear {
+            do { saved = try SMBLogin.saved() }
+            catch { failure = error.localizedDescription }
+        }
+        .sheet(item: $editor, onDismiss: { if folder != nil { opened = true } }) { request in
+            SMBLoginForm(original: request.original, saved: saved) { root, contents, logins in
+                folder = root
+                items = contents
+                saved = logins
+                editor = nil
+            }
+        }
+        .alert("忘记连接？", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+               presenting: removing) { login in
+            Button("取消", role: .cancel) {}
+            Button("忘记连接", role: .destructive) {
+                do {
+                    let remaining = saved.filter { $0.id != login.id }
+                    try SMBLogin.save(remaining)
+                    saved = remaining
+                    Task { await SMBThumbnails.shared.clear(login.id) }
+                } catch { failure = error.localizedDescription }
+            }
+        } message: { login in
+            Text("将移除「\(login.title)」的登录信息和缩略图缓存。Mac 上的文件会保留。")
+        }
+        .alert("无法打开", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+        .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            do {
+                let url = try result.get()
+                let source = try PickedFolder(url)
+                folder = SMBFolder(source: .picked(source), identity: url.absoluteString,
+                                   cache: false, share: url.lastPathComponent, path: "/")
+                items = nil
+                opened = true
+            } catch { failure = error.localizedDescription }
+        }
+        .background {
+            NavigationLink(isActive: $opened) {
+                if let folder { SMBDirectory(folder: folder, initial: items) }
+            } label: { EmptyView() }
+        }
+        .onChange(of: opened) { active in
+            if !active { folder = nil; items = nil }
+        }
+    }
+
+    private func reconnect(_ login: SMBLogin) {
+        guard connecting == nil else { return }
+        connecting = login.id
+        Task {
+            defer { connecting = nil }
+            do {
+                let root = try login.connect(cache: true)
+                items = try await root.list()
+                folder = root
+                opened = true
+            } catch { failure = SMBLogin.message(error) }
+        }
+    }
+}
+
+private struct SMBLoginForm: View {
+    let original: SMBLogin?
+    let saved: [SMBLogin]
+    let onSuccess: (SMBFolder, [SMBEntry], [SMBLogin]) -> Void
+    @State private var login: SMBLogin
+    @State private var remember = true
+    @State private var connecting = false
+    @State private var failure: String?
+    @Environment(\.dismiss) private var dismiss
+
+    init(original: SMBLogin?, saved: [SMBLogin], onSuccess: @escaping (SMBFolder, [SMBEntry], [SMBLogin]) -> Void) {
+        self.original = original
+        self.saved = saved
+        self.onSuccess = onSuccess
+        _login = State(initialValue: original ?? SMBLogin())
+    }
+
+    private var shares: [String] {
+        var names = Set(saved.filter { $0.host.caseInsensitiveCompare(login.host) == .orderedSame }.map(\.share))
+        if login.host == SMBLogin.mac { names.formUnion(SMBLogin.shares) }
+        names.remove("")
+        return names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var body: some View {
+        NavigationView {
+            fields.navigationTitle(original == nil ? "添加连接" : "编辑连接")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(connecting) }
+                }
+        }
+        .navigationViewStyle(.stack)
+        .interactiveDismissDisabled(connecting)
+        .alert("连接失败", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(failure ?? "") }
+    }
+
+    private var fields: some View {
+        Form {
+            Section {
+                HStack(spacing: 14) {
+                    Image(systemName: "desktopcomputer").font(.title).foregroundColor(.podcast)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Mac 文件共享").font(.headline)
+                        Text("SMB · 只读浏览").font(.subheadline).foregroundColor(.secondary)
+                    }
+                }.padding(.vertical, 5)
+                TextField("主机名或 IP 地址", text: resetPassword(\.host))
+                    .keyboardType(.URL).accessibilityIdentifier("smb.host")
+                HStack {
+                    TextField("共享名（可留空）", text: $login.share)
+                        .accessibilityIdentifier("smb.share")
+                    Menu {
+                        ForEach(shares, id: \.self) { name in
+                            Button(name) { login.share = name }
+                        }
+                        Button("列出所有共享") { login.share = "" }
+                    } label: {
+                        Image(systemName: "chevron.down.circle").font(.title3)
+                    }.accessibilityLabel("选择共享")
+                }
+            } footer: {
+                Text("和 Mac 连接同一局域网。找不到主机时，可改填 Mac 的局域网 IP。")
+            }
+            Section {
+                Toggle("以访客身份连接", isOn: $login.guest)
+                if !login.guest {
+                    TextField("Mac 用户名", text: resetPassword(\.user)).textContentType(.username)
+                    SecureField("Mac 登录密码", text: $login.password).textContentType(.password)
+                        .submitLabel(.go).onSubmit { connect() }
+                }
+                if original == nil { Toggle("记住连接", isOn: $remember) }
+            } footer: {
+                Text(remember ? "连接成功后，凭证会存入本机钥匙串，缩略图会缓存在本机。" : "仅连接一次，不保存这次的凭证和缩略图。")
+            }
+            Section {
+                Button(action: connect) {
+                    HStack {
+                        Spacer()
+                        if connecting { ProgressView().padding(.trailing, 4) }
+                        Text(connecting ? "正在连接…" : "连接").font(.headline)
+                        Spacer()
+                    }
+                }
+                .disabled(login.host.isEmpty || (!login.guest && login.user.isEmpty))
+                .accessibilityIdentifier("smb.connect")
+            }
+        }
+        .textInputAutocapitalization(.never).disableAutocorrection(true)
+        .disabled(connecting)
+    }
+
+    private func resetPassword(_ field: WritableKeyPath<SMBLogin, String>) -> Binding<String> {
+        Binding(get: { login[keyPath: field] }, set: {
+            if login[keyPath: field] != $0 { login.password = "" }
+            login[keyPath: field] = $0
+        })
+    }
+
+    private func connect() {
+        guard !connecting, !login.host.isEmpty, login.guest || !login.user.isEmpty else { return }
+        guard login.guest || !login.password.isEmpty else {
+            failure = "请输入 Mac 登录密码，或选择访客身份。"
+            return
+        }
+        connecting = true
+        if login.guest { login.password = "" }
+        let current = login
+        Task {
+            defer { connecting = false }
+            do {
+                let root = try current.connect(cache: remember)
+                let contents = try await root.list()
+                var list = try SMBLogin.saved()
+                if remember {
+                    list.removeAll { $0.id == original?.id || $0.id == current.id }
+                    list.insert(current, at: 0)
+                    try SMBLogin.save(list)
+                    if let original, original.id != current.id { await SMBThumbnails.shared.clear(original.id) }
+                }
+                onSuccess(root, contents, list)
+            } catch { failure = SMBLogin.message(error) }
+        }
+    }
+}
+
+private struct SMBDirectory: View {
+    let folder: SMBFolder
+    @State private var entries: [SMBEntry]?
+    @State private var errorText: String?
+    @State private var search = ""
+    @State private var selected: SMBEntry?
+    @State private var refresh = 0
+    @AppStorage("smb.grid") private var grid = true
+    @AppStorage("smb.columns") private var columns = 3
+    @AppStorage("smb.square") private var square = false
+    @AppStorage("smb.showAll") private var showAll = false
+    @AppStorage("smb.newestFirst") private var newest = true
+
+    init(folder: SMBFolder, initial: [SMBEntry]? = nil) {
+        self.folder = folder
+        _entries = State(initialValue: initial)
+    }
+
+    private var filtered: [SMBEntry] {
+        (entries ?? []).filter {
+            (showAll || $0.visibleByDefault) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
+        }
+            .sorted {
+                if $0.directory != $1.directory { return $0.directory }
+                if newest { return SMBEntry.newestFirst($0, $1) }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+    }
+
+    var body: some View {
+        let visible = filtered
+        let count = grid ? min(6, max(1, columns)) : 1
+        let gap: CGFloat = count >= 5 ? 5 : 10
+        let column = GridItem(.flexible(minimum: 1), spacing: gap, alignment: .top)
+        ScrollView {
+            if let errorText {
+                VStack(spacing: 12) {
+                    Text(errorText).foregroundColor(.secondary)
+                    Button("重试") { Task { await reload() } }
+                }.padding()
+            } else if entries == nil {
+                ProgressView("正在读取…").padding(.top, 90)
+            } else if visible.isEmpty {
+                VStack(spacing: 12) {
+                    Image(systemName: search.isEmpty ? "folder" : "magnifyingglass").font(.largeTitle)
+                    if !showAll && entries?.isEmpty == false && search.isEmpty {
+                        Text("没有图片、视频或 PDF")
+                        Button("显示所有文件") { showAll = true }.foregroundColor(.podcast)
+                    } else {
+                        Text(search.isEmpty ? "文件夹为空" : "没有匹配的文件")
+                    }
+                }.foregroundColor(.secondary).padding(.top, 90)
+            } else {
+                Group {
+                    if grid && !square && count > 1 {
+                        // 每列单独排版。固定分列，避免异步取图使已显示的项目来回换列。
+                        HStack(alignment: .top, spacing: gap) {
+                            ForEach(0..<count, id: \.self) { index in
+                                LazyVStack(spacing: gap + 6) {
+                                    ForEach(stride(from: index, to: visible.count, by: count).map { visible[$0] }) { item in
+                                        cell(item)
+                                    }
+                                }.frame(maxWidth: .infinity)
+                            }
+                        }
+                    } else {
+                        LazyVGrid(columns: Array(repeating: column, count: count), spacing: grid ? gap + 6 : 10) {
+                            ForEach(visible) { item in cell(item) }
+                        }
+                    }
+                }.buttonStyle(.plain).padding(.horizontal, 14).padding(.vertical, 10)
+                Text("\(visible.count) 项").font(.footnote).foregroundColor(.secondary).padding(.vertical)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .reservingMiniPlayer()
+        .navigationTitle(folder.title).navigationBarTitleDisplayMode(.inline)
+        .searchable(text: $search, prompt: "搜索当前文件夹")
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Menu {
+                    Picker("显示", selection: $grid) {
+                        Label("网格", systemImage: "square.grid.2x2").tag(true)
+                        Label("列表", systemImage: "list.bullet").tag(false)
+                    }
+                    Picker("缩略图", selection: $square) {
+                        Label("原比例", systemImage: "rectangle").tag(false)
+                        Label("方形", systemImage: "square").tag(true)
+                    }
+                    if grid {
+                        Menu {
+                            Picker("列数", selection: $columns) {
+                                ForEach(1...6, id: \.self) { n in Text("\(n) 列").tag(n) }
+                            }
+                        } label: { Label("列数 · \(count) 列", systemImage: "rectangle.split.3x1") }
+                    }
+                    Toggle("显示所有文件", isOn: $showAll)
+                    Picker("排序", selection: $newest) {
+                        Text("最新修改优先").tag(true)
+                        Text("按名称").tag(false)
+                    }
+                    Button { Task { await reload(refreshCovers: true) } } label: { Label("刷新", systemImage: "arrow.clockwise") }
+                } label: { Image(systemName: "ellipsis.circle") }
+                .accessibilityLabel("显示与排序")
+            }
+        }
+        .task { if entries == nil { await reload() } }
+        .refreshable { await reload() }
+        .fullScreenCover(item: $selected) { item in
+            SMBPreview(folder: folder, item: item, visible: visible)
+        }
+    }
+
+    @ViewBuilder private func cell(_ item: SMBEntry) -> some View {
+        if item.directory {
+            NavigationLink {
+                SMBDirectory(folder: folder.child(item))
+            } label: { tile(item) }
+        } else {
+            Button { selected = item } label: { tile(item) }
+        }
+    }
+
+    private func tile(_ item: SMBEntry) -> some View {
+        SMBTile(folder: folder, item: item, grid: grid, square: square, columns: columns, refresh: refresh)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(item.name)
+    }
+
+    private func reload(refreshCovers: Bool = false) async {
+        errorText = nil
+        do {
+            let contents = try await folder.list()
+            if refreshCovers { await SMBThumbnails.shared.refreshCovers(folder, contents) }
+            if !Task.isCancelled { entries = contents; refresh += 1 }
+        } catch {
+            if !Task.isCancelled { errorText = error.localizedDescription }
+        }
+    }
+}
+
+private struct SMBTile: View {
+    let folder: SMBFolder
+    let item: SMBEntry
+    let grid: Bool
+    let square: Bool
+    let columns: Int
+    let refresh: Int
+    @State private var loaded: SMBThumbnail?
+    @State private var lastRatio: CGFloat = 1
+
+    private var key: String { folder.thumbnailKey(item) }
+    private var thumbnail: UIImage? {
+        if let loaded, loaded.key == key { return loaded.image }
+        return folder.thumbnails.get(key)?.image
+    }
+
+    private var ratio: CGFloat {
+        guard !square else { return 1 }
+        let natural = thumbnail.map { $0.size.width / max($0.size.height, 1) } ?? lastRatio
+        // 超长图居中裁切，网格高度最多为列宽的 1.5 倍。大图预览仍保留完整内容。
+        return grid ? max(2.0 / 3.0, natural) : natural
+    }
+
+    var body: some View {
+        Group {
+            if grid {
+                VStack(spacing: 6) {
+                    artwork.aspectRatio(ratio, contentMode: .fit)
+                    Text(item.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                }
+            } else {
+                HStack(spacing: 12) {
+                    artwork.aspectRatio(ratio, contentMode: .fit).frame(width: 54, height: 54)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.name).lineLimit(1).truncationMode(.middle)
+                        HStack {
+                            if !item.directory { Text(fileSize(item.size)) }
+                            if let date = item.modified { Text(date, style: .date) }
+                        }.font(.caption).foregroundColor(.secondary)
+                    }
+                    Spacer()
+                    if item.directory { Image(systemName: "chevron.right").foregroundColor(.secondary) }
+                }
+            }
+        }
+        .accessibilityValue(thumbnail == nil ? "" : "已加载缩略图")
+        .task(id: key + "/\(refresh)") {
+            guard item.directory || item.photo || item.movie else { return }
+            if let hit = folder.thumbnails.get(key) {
+                loaded = hit
+            } else {
+                let value = await SMBThumbnails.shared.image(folder, item, key: key)
+                if !Task.isCancelled { loaded = value }
+            }
+        }
+        .onDisappear {
+            // 保留布局比例即可，不让离屏的 SwiftUI 状态长期持有位图。
+            if let image = loaded?.image, image.size.height > 0 {
+                lastRatio = image.size.width / image.size.height
+            }
+            loaded = nil
+        }
+    }
+
+    private var artwork: some View {
+        Color(uiColor: .secondarySystemBackground)
+            .overlay {
+                if let thumbnail {
+                    Image(uiImage: thumbnail).resizable().scaledToFill()
+                } else {
+                    Image(systemName: item.symbol).font(.system(size: grid && columns < 5 ? 40 : 25))
+                        .foregroundColor(item.directory ? .podcast : .secondary)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: grid && columns < 5 ? 10 : 6, style: .continuous))
+            .overlay(alignment: .bottomTrailing) {
+                if item.directory && thumbnail != nil {
+                    Image(systemName: "folder.fill").font(.caption.bold()).foregroundColor(.white)
+                        .padding(4).background(.black.opacity(0.58), in: RoundedRectangle(cornerRadius: 5))
+                        .padding(4).accessibilityLabel("文件夹封面")
+                } else if item.movie {
+                    Image(systemName: "play.circle.fill").foregroundColor(.white)
+                        .background(Circle().fill(.black.opacity(0.4))).padding(5)
+                }
+            }
+    }
+}

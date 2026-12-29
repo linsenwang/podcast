@@ -1,0 +1,7 @@
+// 本地可选配置。只填主机名、用户名和逗号分隔的共享名，不要填写密码。
+// 主机改名时，旧主机名和新主机名需同时配置，才会更新钥匙串中匹配的地址。
+SMB_HOST =
+SMB_PREVIOUS_HOST =
+SMB_USERNAME =
+SMB_SHARES =
+#include? "SMB.local.xcconfig"
