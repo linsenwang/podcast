@@ -709,7 +709,7 @@ struct ReaderResults: View {
     private func markAllButton(_ articles: [ReaderArticle]) -> some View {
         let hasUnread = articles.contains { !$0.isRead }
         return Button { markRead(articles) } label: {
-            Image(systemName: "checkmark.circle")
+            Image(systemName: hasUnread ? "circle.inset.filled" : "circle")
                 .foregroundStyle(Color.control(active: hasUnread))
         }
         .accessibilityLabel("全部标为已读").accessibilityIdentifier("reader.markAll")

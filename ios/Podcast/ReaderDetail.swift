@@ -21,7 +21,7 @@ struct ReaderDetail: View {
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button { store.toggleRead(article) } label: {
-                        Image(systemName: article.isRead ? "circle" : "circle.fill")
+                        Image(systemName: article.isRead ? "circle" : "circle.inset.filled")
                     }
                     .accessibilityIdentifier("reader.read")
                     .accessibilityLabel(article.isRead ? "标为未读" : "标为已读")
