@@ -47,10 +47,19 @@ private struct MiniPlayerInset: ViewModifier {
 }
 
 extension View {
+    // 整行长按菜单和拖动排序会抢走滚动条的手势。只缩进行内容，保留系统滚动条的位置。
+    @ViewBuilder func scrollableList() -> some View {
+        if #available(iOS 17, *) {
+            listStyle(.plain).contentMargins(.trailing, TimelineLayout.indicatorMargin, for: .scrollContent)
+        } else {
+            listStyle(.inset)
+        }
+    }
+
     @ViewBuilder func alignSeparatorToContent(insets: EdgeInsets? = nil, hideBottom: Bool = false) -> some View {
         if #available(iOS 16, *) {
             alignmentGuide(.listRowSeparatorLeading) { _ in
-                insets.map { $0.trailing - $0.leading } ?? 0
+                insets == nil ? 0 : TimelineLayout.margin
             }
                 .alignmentGuide(.listRowSeparatorTrailing) { size in
                     insets == nil ? size[.listRowSeparatorTrailing] : size.width
@@ -525,30 +534,19 @@ private struct ShowGrid: View {
     }
 }
 
-// List 在推断每项的行数时可能遍历整个 ForEach，只交给它已经滚到的部分。
-// 数据源仍是完整的有序列表，搜索、置顶和连播不受分页边界影响。
-struct PagedRows<Item: Identifiable, Row: View>: View {
+// 把完整列表交给系统计算滚动条范围，每项固定一行，让 List 按需创建行视图。
+struct ListRows<Item: Identifiable, Row: View>: View {
     let items: ArraySlice<Item>
     var insets: EdgeInsets? = nil
     var hideLastSeparator = false
     @ViewBuilder let row: (Item) -> Row
-    private static var pageSize: Int { 40 }
-    @State private var limit = Self.pageSize
 
     var body: some View {
-        let page = items.prefix(limit)
-        let tail = page.suffix(8)
-        ForEach(page) { item in
-            // 固定为一行，List 无需先求出每个子视图的 body 来确定行数。
+        ForEach(items) { item in
             VStack(spacing: 0) { row(item) }
                 .listRowInsets(insets)
-                .firstListRow(item.id == page.first?.id)
+                .firstListRow(item.id == items.first?.id)
                 .alignSeparatorToContent(insets: insets, hideBottom: hideLastSeparator && item.id == items.last?.id)
-                .onAppear {
-                    if page.count == limit && limit < items.count && tail.contains(where: { $0.id == item.id }) {
-                        limit += Self.pageSize
-                    }
-                }
         }
     }
 }
@@ -561,10 +559,10 @@ private struct FavoritesView: View {
                 Placeholder(symbol: "heart", title: "还没有收藏单集", detail: "长按单集，轻点「收藏」。")
                     .listRowSeparator(.hidden)
             }
-            PagedRows(items: library.favorites[...], insets: TimelineLayout.insets) { episode in
+            ListRows(items: library.favorites[...], insets: TimelineLayout.insets) { episode in
                 EpisodeRow(episode: episode, favoritesOnly: true)
             }
-        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("收藏")
+        }.scrollableList().reservingMiniPlayer().navigationTitle("收藏")
     }
 }
 
@@ -576,10 +574,10 @@ private struct PinnedView: View {
                 Placeholder(symbol: "pin", title: "还没有置顶单集", detail: "长按单集，轻点「置顶」。")
                     .listRowSeparator(.hidden)
             }
-            PagedRows(items: library.pinnedEpisodes[...], insets: TimelineLayout.insets) { episode in
+            ListRows(items: library.pinnedEpisodes[...], insets: TimelineLayout.insets) { episode in
                 EpisodeRow(episode: episode, pinsOnly: true)
             }
-        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("置顶")
+        }.scrollableList().reservingMiniPlayer().navigationTitle("置顶")
         .toolbar {
             if library.hasFinishedPins {
                 Button("取消已完播置顶") { library.unpinFinished() }
@@ -596,11 +594,11 @@ private struct LatestView: View {
                 Placeholder(symbol: "clock", title: "暂无单集", detail: "下拉刷新订阅").listRowSeparator(.hidden)
             }
             let latest = library.latestEpisodes
-            PagedRows(items: latest[...], insets: TimelineLayout.insets) { episode in
+            ListRows(items: latest[...], insets: TimelineLayout.insets) { episode in
                 EpisodeRow(episode: episode, latest: true)
             }
         }
-        .listStyle(.plain).reservingMiniPlayer().navigationTitle("最新单集")
+        .scrollableList().reservingMiniPlayer().navigationTitle("最新单集")
         .refreshable { await library.refresh() }
     }
 }
@@ -653,7 +651,7 @@ struct PodcastSearchSections: View {
         }
         if !matches.isEmpty {
             Section("单集 \(matches.count)") {
-                PagedRows(items: matches[...], insets: TimelineLayout.insets) { episode in
+                ListRows(items: matches[...], insets: TimelineLayout.insets) { episode in
                     EpisodeRow(episode: episode, search: text)
                 }.id(text)
             }
@@ -679,7 +677,11 @@ enum TimelineLayout {
     static let textSpacing: CGFloat = 12
     static let margin: CGFloat = 20
 
-    static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin)
+    static var indicatorMargin: CGFloat {
+        if #available(iOS 17, *) { return 14 }
+        return 0
+    }
+    static let insets = EdgeInsets(top: 12, leading: 0, bottom: 12, trailing: margin - indicatorMargin)
 }
 
 struct TimelineText<Metadata: View>: View {
@@ -823,11 +825,11 @@ private struct EpisodesView: View {
                     }
                 }.firstListRow()
             }
-            PagedRows(items: rows, insets: TimelineLayout.insets) { row($0) }
+            ListRows(items: rows, insets: TimelineLayout.insets) { row($0) }
                 .id(search)
             if episodes.isEmpty { emptyState.listRowSeparator(.hidden) }
         }
-        .listStyle(.plain)
+        .scrollableList()
         .reservingMiniPlayer()
         .navigationBarTitleDisplayMode(.inline)
         .refreshable { await library.refresh() }
@@ -1327,7 +1329,7 @@ private struct Subscriptions: View {
                 }.contextMenu { CompleteShowButton(feed: feed) }
                     .firstListRow(feed.id == shows.first?.id)
             }
-        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("节目")
+        }.scrollableList().reservingMiniPlayer().navigationTitle("节目")
             .searchable(text: $query, prompt: "搜索订阅")
             .refreshable { await library.refresh() }
     }
@@ -1348,19 +1350,19 @@ private struct OfflineView: View {
             }
             if !other.isEmpty {
                 Section("下载任务 \(other.count)") {
-                    PagedRows(items: other[...], insets: TimelineLayout.insets) { item in
+                    ListRows(items: other[...], insets: TimelineLayout.insets) { item in
                         EpisodeRow(episode: item.episode, offline: true)
                     }
                 }
             }
             if !ready.isEmpty {
                 Section("已下载 \(ready.count) 集，\(fileSize(downloads.total))") {
-                    PagedRows(items: ready[...], insets: TimelineLayout.insets) { item in
+                    ListRows(items: ready[...], insets: TimelineLayout.insets) { item in
                         EpisodeRow(episode: item.episode, offline: true)
                     }
                 }
             }
-        }.listStyle(.plain).reservingMiniPlayer().navigationTitle("已下载")
+        }.scrollableList().reservingMiniPlayer().navigationTitle("已下载")
             .background { ManagementLink(active: $management) }
             .refreshable { await library.refresh() }
             .toolbar {

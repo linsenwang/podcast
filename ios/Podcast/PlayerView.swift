@@ -792,7 +792,7 @@ private struct UpcomingEpisodes<Current: View>: View {
                 .listSectionSeparator(.hidden)
             }
         }
-        .listStyle(.plain)
+        .scrollableList()
         .queueSpacing()
         .buttonStyle(.automatic)
         .tint(.white)
@@ -815,7 +815,7 @@ private struct UpcomingEpisodes<Current: View>: View {
     private var upcomingRows: some View {
         ForEach(library.upcoming) { episode in
             row(episode)
-                .listRowInsets(EdgeInsets(top: 4, leading: inset, bottom: 4, trailing: inset))
+                .listRowInsets(EdgeInsets(top: 4, leading: inset, bottom: 4, trailing: max(0, inset - TimelineLayout.indicatorMargin)))
                 .listRowBackground(Color.clear)
                 .listRowSeparator(.hidden)
         }
@@ -872,11 +872,11 @@ private struct QueuePicker: View {
                             detail: text.isEmpty ? "只能添加未完播的单集，离线队列仅显示已下载的单集。" : "试试其他节目或单集名称")
                     .listRowSeparator(.hidden)
             }
-            PagedRows(items: episodes[...]) { episode in
+            ListRows(items: episodes[...]) { episode in
                 pickerRow(episode, canAdd: !added.contains(episode.id))
             }.id(text)
         }
-        .listStyle(.plain)
+        .scrollableList()
         .navigationTitle("添加单集")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "节目或单集")

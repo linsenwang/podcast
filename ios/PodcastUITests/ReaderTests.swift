@@ -6,7 +6,8 @@ import UIKit
 final class ReaderTests: XCTestCase {
     private func server(feedTitle: String, media: (image: XCTestExpectation, frame: XCTestExpectation)? = nil,
                         extraHTML: String = "", video: Data? = nil, cover: XCTestExpectation? = nil,
-                        repeatedCover: XCTestExpectation? = nil, articleBase: String = "https://example.org") throws -> NWListener {
+                        repeatedCover: XCTestExpectation? = nil, articleBase: String = "https://example.org",
+                        extraArticles: Int = 0) throws -> NWListener {
         // 列表只取 src，正文使用 srcset，避免缩略图请求误报为网页中的图片。
         let markup = media == nil ? extraHTML : """
             <img src="/thumb.png" srcset="/coast.png 1x" alt="海边日出">
@@ -32,6 +33,15 @@ final class ReaderTests: XCTestCase {
         let now = Date()
         let dates = ISO8601DateFormatter()
         let today = Calendar.current.startOfDay(for: now)
+        let articles = (0..<extraArticles).map { index in
+            let date = dates.string(from: today.addingTimeInterval(Double(index)))
+            return """
+                <item><guid isPermaLink="false">extra-\(index)</guid>
+                  <title>沿岸记录第\(index)篇</title><pubDate>\(date)</pubDate>
+                  <link>\(articleBase)/extra/\(index)</link><description>沿岸记录</description>
+                </item>
+                """
+        }.joined()
         let feed = """
             <?xml version="1.0" encoding="UTF-8"?>
             <rss version="2.0"><channel>
@@ -55,6 +65,7 @@ final class ReaderTests: XCTestCase {
                 <pubDate>\(dates.string(from: today.addingTimeInterval(-3600)))</pubDate>
                 <description><![CDATA[<p>夜里，渔船陆续离港。</p>]]></description>
               </item>
+              \(articles)
             </channel></rss>
             """
         let parameters = NWParameters.tcp
@@ -191,6 +202,19 @@ final class ReaderTests: XCTestCase {
         XCTAssertFalse(app.staticTexts["在我的 iPhone 上"].exists)
         XCTAssertTrue(feed.waitForExistence(timeout: 8))
         return (app, feed, article)
+    }
+
+    @MainActor
+    func testReaderScrollIndicatorReachesOldestArticle() throws {
+        continueAfterFailure = false
+        let title = "沿岸周刊"
+        let listener = try server(feedTitle: title, extraArticles: 158)
+        defer { listener.cancel() }
+        let (app, _, _) = try subscribe(listener, title: title)
+        app.tabBars.buttons["阅读"].tap()
+        XCTAssertTrue(app.navigationBars["阅读"].waitForExistence(timeout: 5))
+        app.dragScrollIndicatorToBottom(title: "阅读")
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "沿岸记录第0篇")).firstMatch.isHittable)
     }
 
     @MainActor

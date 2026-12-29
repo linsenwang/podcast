@@ -1,6 +1,22 @@
 import XCTest
 import Network
 
+extension XCUIApplication {
+    @MainActor
+    func dragScrollIndicatorToBottom(title: String) {
+        // 先短滑让系统滚动条出现，马上按住滑块往下拖。普通列表拖动方向相反。
+        let origin = coordinate(withNormalizedOffset: .zero)
+        let bounds = frame
+        let top = navigationBars[title].frame.maxY
+        let start = origin.withOffset(CGVector(dx: bounds.midX, dy: bounds.midY))
+        let thumb = origin.withOffset(CGVector(dx: bounds.width - 4, dy: top + 32))
+        let end = origin.withOffset(CGVector(dx: bounds.width - 4, dy: bounds.height - 32))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -130)),
+                    withVelocity: .slow, thenHoldForDuration: 0.1)
+        thumb.press(forDuration: 0.55, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0.3)
+    }
+}
+
 extension XCUIElement {
     // 固定拖动距离，区分只展开按钮和滑到底直接执行。
     @MainActor
@@ -337,24 +353,37 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
-    func testPagingAndSharedMiniPlayer() throws {
+    private func launchLongSeries(count: Int) throws -> (XCUIApplication, String) {
         continueAfterFailure = false
         let feed = UUID().uuidString
-        let items = (0..<55).map { n in
+        let items = (0..<count).map { n in
             #"{"g":"\#(n)","t":"海边散步第\#(n)集","d":60,"p":\#(1000-n),"u":"sample.wav"}"#
         }
         let catalog = Data("""
           {"feeds":[{"id":"\(feed)","title":"海边散步","episodes":[\(items.joined(separator: ","))]}]}
           """.utf8)
         let listener = try server(catalog: catalog)
-        defer { listener.cancel() }
+        addTeardownBlock { listener.cancel() }
         let app = XCUIApplication()
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-downloadLatest", "NO", "-oldestFirst", "NO"]
         launchPodcasts(app)
-        let first = app.buttons["episode.\(feed)/0"]
-        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(app.buttons["episode.\(feed)/0"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.navigationBars["播客"].exists)
+        return (app, feed)
+    }
+
+    @MainActor
+    func testScrollIndicatorReachesPastFirstPage() throws {
+        let (app, feed) = try launchLongSeries(count: 160)
+        app.dragScrollIndicatorToBottom(title: "播客")
+        XCTAssertTrue(app.buttons["episode.\(feed)/159"].isHittable)
+    }
+
+    @MainActor
+    func testPagingAndSharedMiniPlayer() throws {
+        let (app, feed) = try launchLongSeries(count: 55)
+        let first = app.buttons["episode.\(feed)/0"]
         first.tap()
         app.buttons["暂停"].tap()
         let player = app.buttons["展开播放器，海边散步第0集"]

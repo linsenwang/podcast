@@ -246,7 +246,7 @@ private struct PlaylistDetail: View {
                     }
                 }
             }
-            .listStyle(.plain)
+            .scrollableList()
             .reservingMiniPlayer()
             .navigationTitle(list.name)
             .toolbar {
@@ -288,7 +288,7 @@ private struct PlaylistPicker: View {
                 if matches.isEmpty {
                     Text(text.isEmpty ? "暂无可添加的单集" : "没有符合条件的单集").foregroundStyle(.secondary)
                 }
-                PagedRows(items: matches[...]) { episode in
+                ListRows(items: matches[...]) { episode in
                     let active = chosen.contains(episode.id)
                     Button {
                         if active { selected.removeAll { $0.id == episode.id } }
@@ -303,7 +303,7 @@ private struct PlaylistPicker: View {
                     .accessibilityAddTraits(active ? .isSelected : [])
                 }.id(text)
             }
-            .listStyle(.plain)
+            .scrollableList()
             .searchable(text: $query, prompt: "搜索节目或单集")
             .navigationTitle("添加单集").navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -636,7 +636,7 @@ struct ReaderResults: View {
                 rows(visible, feeds: feeds)
             }
         }
-        .listStyle(.plain)
+        .scrollableList()
         .animation(reduceMotion || searching ? nil : .easeInOut(duration: 0.25), value: visible.count)
         .confirmationDialog("将「\((markingRead?.author ?? markingRead?.feed.title ?? "").displayText)」的所有文章标为已读？",
                             isPresented: Binding(get: { markingRead != nil }, set: { if !$0 { markingRead = nil } }),
@@ -694,7 +694,7 @@ struct ReaderResults: View {
     }
 
     private func rows(_ articles: [ReaderArticle], feeds: [URL: ReaderFeed]) -> some View {
-        PagedRows(items: articles[...], insets: TimelineLayout.insets, hideLastSeparator: true) { article in
+        ListRows(items: articles[...], insets: TimelineLayout.insets, hideLastSeparator: true) { article in
             articleRow(article, feed: feeds[article.feedURL])
         }.id(search)
     }
