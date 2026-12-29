@@ -127,6 +127,41 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
+    private func unifiedSettingsButton(_ app: XCUIApplication) -> XCUIElement {
+        let entries = app.buttons.matching(NSPredicate(format: "label == %@", "设置与管理"))
+        XCTAssertTrue(entries.firstMatch.waitForExistence(timeout: 4))
+        XCTAssertEqual(entries.count, 1)
+        XCTAssertFalse(app.buttons["设置"].exists)
+        XCTAssertFalse(app.buttons["管理"].exists)
+        return entries.firstMatch
+    }
+
+    @MainActor
+    func testPodcastToolbarPlacement() throws {
+        let listener = try server(title: "测试单集")
+        defer { listener.cancel() }
+        let app = XCUIApplication()
+        app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+        // 让筛选开关读写自己的偏好，启动参数中的 -hideFinished 会覆盖点按后的值。
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-downloadLatest", "NO"]
+        app.launch()
+        let menu = app.navigationBars.buttons["筛选与设置"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+        let show = app.navigationBars.buttons["显示已完播"]
+        let hide = app.navigationBars.buttons["隐藏已完播"]
+        let filters = show.exists ? [show, hide] : [hide, show]
+        for filter in filters {
+            XCTAssertTrue(filter.waitForExistence(timeout: 4))
+            XCTAssertLessThan(menu.frame.midX, app.frame.midX)
+            XCTAssertGreaterThan(filter.frame.midX, app.frame.midX)
+            filter.tap()
+        }
+        XCTAssertTrue(filters[0].waitForExistence(timeout: 4))
+        menu.tap()
+        XCTAssertTrue(unifiedSettingsButton(app).isHittable)
+    }
+
+    @MainActor
     func testHomeMenuSharesMixingSetting() throws {
         let (app, rows) = try launchSeries()
         let menu = app.navigationBars.buttons["筛选与设置"]
@@ -142,10 +177,12 @@ final class OfflineTests: XCTestCase {
         app.buttons["最新在前"].tap()
         XCTAssertLessThan(rows[0].frame.minY, rows[2].frame.minY)
         menu.tap()
-        app.buttons["设置"].tap()
+        unifiedSettingsButton(app).tap()
+        let managementBar = app.navigationBars["设置与管理"]
+        XCTAssertTrue(managementBar.waitForExistence(timeout: 5))
         XCTAssertTrue(setting.waitForExistence(timeout: 5))
         let initial = try XCTUnwrap(setting.value as? String)
-        app.navigationBars.buttons["完成"].tap()
+        managementBar.buttons.firstMatch.tap()
         menu.tap()
         let mixing = app.buttons[label]
         XCTAssertTrue(mixing.waitForExistence(timeout: 5))
@@ -155,13 +192,8 @@ final class OfflineTests: XCTestCase {
         add(capture)
         mixing.tap()
         menu.tap()
-        app.buttons["设置"].tap()
-        XCTAssertTrue(setting.waitForExistence(timeout: 5))
-        XCTAssertEqual(setting.value as? String, initial == "1" ? "0" : "1")
-        app.navigationBars.buttons["完成"].tap()
+        app.buttons["设置与管理"].tap()
         XCTAssertFalse(app.tabBars.buttons["管理"].exists)
-        app.navigationBars.buttons["筛选与设置"].tap()
-        app.buttons["管理"].tap()
         XCTAssertTrue(setting.waitForExistence(timeout: 5))
         XCTAssertTrue(setting.isHittable)
         XCTAssertEqual(setting.value as? String, initial == "1" ? "0" : "1")
@@ -171,7 +203,7 @@ final class OfflineTests: XCTestCase {
         add(management)
         setting.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(setting.value as? String, initial)
-        app.navigationBars["管理"].buttons.firstMatch.tap()
+        managementBar.buttons.firstMatch.tap()
         rows[0].tap()
         XCTAssertTrue(app.buttons["暂停"].waitForExistence(timeout: 5))
         let current = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
@@ -186,7 +218,7 @@ final class OfflineTests: XCTestCase {
         let (app, _) = try launchSeries()
         XCTAssertFalse(app.tabBars.buttons["管理"].exists)
         app.navigationBars.buttons["筛选与设置"].tap()
-        app.buttons["管理"].tap()
+        app.buttons["设置与管理"].tap()
         let mixing = app.switches["同时播放"].firstMatch
         let volume = app.sliders["播客音量"]
         let reset = app.buttons["重设播客音量为 100%"]
@@ -451,6 +483,23 @@ final class OfflineTests: XCTestCase {
     }
 
     @MainActor
+    func testMiniPlayerSwipeToExpand() throws {
+        let (app, rows) = try launchSeries()
+        rows[0].tap()
+        app.buttons["暂停"].tap()
+        let mini = app.buttons["展开播放器，第一集"]
+        XCTAssertTrue(mini.waitForExistence(timeout: 4))
+        let start = mini.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.08, thenDragTo: start.withOffset(CGVector(dx: 0, dy: -110)))
+        let toggle = app.buttons["fullPlaybackToggle"]
+        XCTAssertTrue(toggle.waitForExistence(timeout: 4))
+        XCTAssertEqual(toggle.label, "播放")
+        app.buttons["收起播放器"].tap()
+        XCTAssertTrue(mini.waitForExistence(timeout: 4))
+        XCTAssertTrue(app.buttons["播放"].isHittable)
+    }
+
+    @MainActor
     func testFullPlayerControls() throws {
         continueAfterFailure = false
         let title = "走过海岸线，听一场冬日的雨，和久别的朋友重回故乡，在熟悉的小巷里寻找记忆中的书店与老唱片，聊聊这些年错过的风景"
@@ -597,6 +646,62 @@ final class OfflineTests: XCTestCase {
         for row in rows {
             row.swipeRight()
             app.buttons["移除"].tap()
+        }
+    }
+
+    @MainActor
+    func testPlayerArtworkAspectRatio() throws {
+        continueAfterFailure = false
+        for wide in [true, false] {
+            let size = wide ? CGSize(width: 240, height: 120) : CGSize(width: 120, height: 240)
+            // 两端各留一条红带。方形裁切会丢掉它们，拉伸则会改变两条色带的外接矩形比例。
+            let cover = UIGraphicsImageRenderer(size: size).pngData { context in
+                let rect = CGRect(origin: .zero, size: size)
+                UIColor.red.setFill()
+                context.fill(rect)
+                UIColor.white.setFill()
+                context.fill(rect.insetBy(dx: wide ? 40 : 0, dy: wide ? 0 : 40))
+            }
+            let feed = UUID().uuidString
+            let catalog = Data("""
+                {"feeds":[{"id":"\(feed)","title":"测试节目","episodes":[
+                  {"g":"sample","t":"比例测试","i":"cover.png","d":60,"p":2000,"u":"sample.wav"}]}]}
+                """.utf8)
+            let listener = try server(catalog: catalog, cover: cover)
+            defer { listener.cancel() }
+            let app = XCUIApplication()
+            app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
+            app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-downloadLatest", "NO"]
+            app.launch()
+            defer { app.terminate() }
+            let row = app.buttons["episode.\(feed)/sample"]
+            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            row.tap()
+            app.buttons["暂停"].tap()
+            app.buttons["展开播放器，比例测试"].tap()
+            XCTAssertTrue(app.buttons["fullPlaybackToggle"].waitForExistence(timeout: 5))
+            let shot = XCUIScreen.main.screenshot()
+            let capture = XCTAttachment(screenshot: shot)
+            capture.name = wide ? "WideCover" : "TallCover"
+            capture.lifetime = .keepAlways
+            add(capture)
+
+            // 缩小截图，忽略较暗的模糊背景，只测量原图中明亮的红色区域。
+            let source = try XCTUnwrap(shot.image.cgImage)
+            let w = 240, h = source.height * w / source.width
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            try bytes.withUnsafeMutableBytes { buffer in
+                let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: w, height: h,
+                    bitsPerComponent: 8, bytesPerRow: w * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(source, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+            var bounds = CGRect.null
+            for i in 0..<(w * h) where bytes[i * 4] > 200 && bytes[i * 4 + 1] < 80 && bytes[i * 4 + 2] < 80 {
+                bounds = bounds.union(CGRect(x: i % w, y: i / w, width: 1, height: 1))
+            }
+            XCTAssertGreaterThan(min(bounds.width, bounds.height), 30)
+            XCTAssertEqual(bounds.width / bounds.height, size.width / size.height, accuracy: 0.05)
         }
     }
 
@@ -906,8 +1011,6 @@ final class OfflineTests: XCTestCase {
         app.launchEnvironment["PODCAST_TEST_SERVER"] = "http://127.0.0.1:\(try XCTUnwrap(listener.port))/"
         app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN", "-downloadLatest", "NO"]
         app.launch()
-        app.navigationBars.buttons["显示已完播"].tap()
-        app.navigationBars.buttons["隐藏已完播"].tap()
         app.tabBars.buttons["资料库"].tap()
         app.navigationBars.buttons["资料库选项与设置"].tap()
         XCTAssertTrue(app.buttons["自动下载最新单集"].waitForExistence(timeout: 4))
@@ -915,7 +1018,9 @@ final class OfflineTests: XCTestCase {
         menu.name = "LibraryMenu"
         menu.lifetime = .keepAlways
         add(menu)
-        app.buttons["设置"].tap()
+        unifiedSettingsButton(app).tap()
+        let managementBar = app.navigationBars["设置与管理"]
+        XCTAssertTrue(managementBar.waitForExistence(timeout: 5))
         XCTAssertTrue(app.switches["自动下载最新单集"].firstMatch.waitForExistence(timeout: 4))
         let settings = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         settings.name = "Settings"
@@ -925,14 +1030,15 @@ final class OfflineTests: XCTestCase {
         XCTAssertFalse(presets.exists)
         app.buttons["倍速预设"].firstMatch.tap()
         XCTAssertTrue(presets.waitForExistence(timeout: 3))
-        app.navigationBars.buttons["完成"].tap()
+        managementBar.buttons.firstMatch.tap()
         let oldest = app.buttons["最早更新"].exists
         app.buttons[oldest ? "最早更新" : "最近更新"].tap()
         XCTAssertTrue(app.buttons[oldest ? "最近更新" : "最早更新"].exists)
         XCTAssertFalse(app.tabBars.buttons["搜索"].exists)
-        app.navigationBars.buttons["资料库选项与设置"].tap()
-        app.buttons["管理"].tap()
-        XCTAssertTrue(app.navigationBars["管理"].waitForExistence(timeout: 5))
+        app.buttons["已下载"].tap()
+        app.navigationBars.buttons["下载管理"].tap()
+        app.buttons["下载设置"].tap()
+        XCTAssertTrue(managementBar.waitForExistence(timeout: 5))
         XCTAssertTrue(app.switches["同时播放"].firstMatch.isHittable)
         let refresh = app.buttons["抓取全部订阅"]
         for _ in 0..<3 {
@@ -944,7 +1050,10 @@ final class OfflineTests: XCTestCase {
         dashboard.name = "Dashboard"
         dashboard.lifetime = .keepAlways
         add(dashboard)
-        app.navigationBars["管理"].buttons.firstMatch.tap()
+        managementBar.buttons.firstMatch.tap()
+        let downloadsBar = app.navigationBars["已下载"]
+        XCTAssertTrue(downloadsBar.waitForExistence(timeout: 5))
+        downloadsBar.buttons.firstMatch.tap()
         let search = app.searchFields["节目或单集"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.tap()
@@ -981,23 +1090,25 @@ final class OfflineTests: XCTestCase {
         add(menu)
         remove.tap()
         func openSettings() {
-            XCTAssertFalse(app.navigationBars.buttons["设置"].exists)
+            XCTAssertFalse(app.navigationBars.buttons["设置与管理"].exists)
             app.navigationBars.buttons["筛选与设置"].tap()
-            app.buttons["设置"].tap()
+            app.buttons["设置与管理"].tap()
+            XCTAssertTrue(app.navigationBars["设置与管理"].waitForExistence(timeout: 5))
         }
         openSettings()
         let toggle = app.switches["自动下载最新单集"].firstMatch
         XCTAssertTrue(toggle.waitForExistence(timeout: 5))
         XCTAssertEqual(toggle.value as? String, "1")
-        app.swipeUp()
-        XCTAssertEqual(app.switches["播放时自动下载"].firstMatch.value as? String, "0")
+        let automatic = app.switches["播放时自动下载"].firstMatch
+        if !automatic.isHittable { app.swipeUp(velocity: .slow) }
+        XCTAssertEqual(automatic.value as? String, "0")
         let options = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         options.name = "DownloadSettings"
         options.lifetime = .keepAlways
         add(options)
         app.buttons["latestCount"].firstMatch.tap()
         app.buttons["最新 2 集"].firstMatch.tap()
-        app.navigationBars.buttons["完成"].tap()
+        app.navigationBars["设置与管理"].buttons.firstMatch.tap()
         wait(for: [XCTNSPredicateExpectation(predicate: ready, object: previous)], timeout: 20)
         XCTAssertFalse(app.buttons["episode.test/bad"].label.contains("下载"))
         app.terminate()
@@ -1018,10 +1129,10 @@ final class OfflineTests: XCTestCase {
         wait(for: [XCTNSPredicateExpectation(predicate: ready, object: second)], timeout: 20)
         openSettings()
         XCTAssertEqual(toggle.value as? String, "1")
-        if !toggle.isHittable { app.swipeUp() }
+        if !toggle.isHittable { app.swipeUp(velocity: .slow) }
         toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5)).tap()
         XCTAssertEqual(toggle.value as? String, "0")
-        app.navigationBars.buttons["完成"].tap()
+        app.navigationBars["设置与管理"].buttons.firstMatch.tap()
         second.swipeRight()
         app.buttons["移除"].tap()
         previous.swipeRight()

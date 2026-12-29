@@ -1,13 +1,13 @@
 import SwiftUI
 
-private struct Dashboard: Decodable {
-    struct Channel: Decodable {
+private struct Dashboard: Decodable, Equatable {
+    struct Channel: Decodable, Equatable {
         let ID, Title, Provider: String
         let Ready, Total, Pending, Failed: Int
         let Errors: [String]?
     }
-    struct Status: Decodable { let Enabled, Busy: Bool }
-    struct Job: Decodable {
+    struct Status: Decodable, Equatable { let Enabled, Busy: Bool }
+    struct Job: Decodable, Equatable {
         let Title, Feed, Stage: String
         let Bytes, Total: Int64
         var stage: String {
@@ -27,6 +27,8 @@ private struct Dashboard: Decodable {
 }
 
 struct Management: View {
+    static let title = "设置与管理"
+
     @EnvironmentObject private var library: Library
     @Environment(\.scenePhase) private var phase
     @State private var model: Dashboard?
@@ -44,7 +46,7 @@ struct Management: View {
     var body: some View {
         List {
             if query.isEmpty {
-                SettingsView(inline: true)
+                SettingsSections()
             }
             if let problem {
                 Button { Task { await load() } } label: {
@@ -79,7 +81,7 @@ struct Management: View {
             } else if problem == nil { ProgressView("正在读取订阅源…") }
         }
         .reservingMiniPlayer()
-        .navigationTitle("管理").navigationBarTitleDisplayMode(.large)
+        .navigationTitle(Self.title).navigationBarTitleDisplayMode(.large)
         .searchable(text: $query, prompt: "搜索订阅源名称或 ID")
         .confirmationDialog(confirm == "pause" ? "暂停服务器的历史补下载？" : "请求抓取所有已启用的订阅源？",
                             isPresented: Binding(get: { confirm != nil }, set: { if !$0 { confirm = nil } }),
@@ -196,11 +198,13 @@ struct Management: View {
         do {
             let dashboard = try await Dashboard.fetch(path)
             guard id == requestID, !Task.isCancelled else { return }
-            model = dashboard
+            if model != dashboard { model = dashboard }
             lastLoaded = Date()
-            problem = nil
+            if problem != nil { problem = nil }
         } catch {
-            if id == requestID && !Task.isCancelled { problem = "无法获取管理数据，将自动重试" }
+            if id == requestID && !Task.isCancelled && problem == nil {
+                problem = "无法获取管理数据，将自动重试"
+            }
         }
     }
 

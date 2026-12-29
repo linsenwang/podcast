@@ -55,19 +55,17 @@ func fileSize(_ bytes: Int64) -> String {
     ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
 }
 
-private let imageCache = NSCache<NSURL, UIImage>()
-
 struct Cover: View {
     let episode: Episode
     var radius: CGFloat = 8
     var fadeIn = false
-    @State private var art: UIImage?
-    @State private var loaded: URL?
+    var sizeForArtwork: ((CGSize) -> CGSize)?
+    @State private var loaded: (url: URL, image: UIImage)?
 
     private var artwork: UIImage? {
         guard let url = episode.artwork else { return nil }
         // 展开时首帧就复用迷你播放器缓存的图片，避免背景先显示占位色。
-        return loaded == url ? art : imageCache.object(forKey: url as NSURL)
+        return loaded?.url == url ? loaded?.image : PodcastArtwork.cached(url)
     }
 
     private var tint: Color {
@@ -77,6 +75,7 @@ struct Cover: View {
 
     var body: some View {
         let image = artwork
+        let size = sizeForArtwork?(image?.size ?? CGSize(width: 1, height: 1))
         Color(uiColor: .secondarySystemBackground).overlay {
             if let art = image {
                 Image(uiImage: art).resizable().scaledToFill()
@@ -93,26 +92,23 @@ struct Cover: View {
                 }
             }
         }
-        .animation(fadeIn ? .easeOut(duration: 0.16) : nil, value: image != nil)
+        // 同一张图只改变裁切框的大小，避免原图和方形缩略图之间变成两个视图交叉淡化。
+        .frame(width: size?.width, height: size?.height)
         .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(.primary.opacity(0.08)))
         .accessibilityHidden(true)
         .task(id: episode.artwork) {
-            guard let url = episode.artwork else { return }
-            if let cached = imageCache.object(forKey: url as NSURL) {
-                art = cached
-                loaded = url
+            guard let url = episode.artwork else { loaded = nil; return }
+            guard loaded?.url != url else { return }
+            if let cached = PodcastArtwork.cached(url) {
+                loaded = (url, cached)
                 return
             }
-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-            request.networkServiceType = .background
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  !Task.isCancelled, let image = UIImage(data: data) else { return }
-            imageCache.countLimit = 96
-            imageCache.setObject(image, forKey: url as NSURL)
-            art = image
-            loaded = url
+            loaded = nil
+            guard let image = await PodcastArtwork.image(for: url), !Task.isCancelled else { return }
+            withAnimation(fadeIn ? .easeOut(duration: 0.16) : nil) { loaded = (url, image) }
         }
+        .onDisappear { loaded = nil }
     }
 }
 
@@ -129,12 +125,6 @@ struct LibraryView: View {
 
     var body: some View {
         episodeDialogs(LibraryTabs(presentation: presentation), inPlayer: false)
-            .overlay {
-                Color.black.opacity(presentation.showing ? 0.45 : 0)
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                    .animation(.easeInOut(duration: 0.28), value: presentation.showing)
-            }
             .onChange(of: library.current?.id) { if $0 == nil { presentation.showing = false } }
             .fullScreenCover(isPresented: $presentation.showing) {
                 let player = episodeDialogs(PlayerView(), inPlayer: true)
@@ -172,7 +162,6 @@ private func tabNavigation<Content: View>(@ViewBuilder _ content: () -> Content)
 private struct LibraryTabs: View {
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
-    @State private var settings = false
     @State private var barHeight: CGFloat?
 
     var body: some View {
@@ -180,12 +169,12 @@ private struct LibraryTabs: View {
             let bottom = bounds.frame(in: .global).maxY
             TabView {
                 navigation(bottom: bottom) {
-                    EpisodesView(settings: $settings)
+                    EpisodesView()
                 }
                 .background { TabPreparation() }
                 .tabItem { Label("首页", systemImage: "house.fill") }
                 navigation(bottom: bottom) {
-                    CollectionView(settings: $settings)
+                    CollectionView()
                 }.tabItem { Label("资料库", systemImage: "books.vertical.fill") }
                 navigation(bottom: bottom) {
                     SMBFilesView()
@@ -198,7 +187,6 @@ private struct LibraryTabs: View {
                 }
             }
         }
-        .sheet(isPresented: $settings) { SettingsView() }
     }
 
     // 切换时，新导航栈第一帧可能还未给标签栏留空间，沿用上一次有效高度。
@@ -237,10 +225,10 @@ private struct TabPreparation: View {
         if step != .finished {
             ZStack {
                 if step == .library {
-                    tabNavigation { CollectionView(settings: .constant(false), preparing: true) }
+                    tabNavigation { CollectionView(preparing: true) }
                 } else if step == .playback || step == .settings {
                     // 先测量顶部播放控件，再让 List 生成其余首屏行。
-                    tabNavigation { List { SettingsView(inline: true) } }
+                    tabNavigation { List { SettingsSections() } }
                         .frame(maxHeight: step == .playback ? 220 : .infinity)
                 }
                 Color(uiColor: .systemBackground)
@@ -263,6 +251,7 @@ private struct TabPreparation: View {
 }
 
 private struct PlayerDock: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var library: Library
     let presentation: PlayerPresentation
 
@@ -272,12 +261,16 @@ private struct PlayerDock: View {
                 Label(message, systemImage: "checkmark.circle.fill")
                     .font(.subheadline.weight(.medium)).padding(.vertical, 10).padding(.horizontal, 16)
                     .background(.regularMaterial, in: Capsule()).padding(.bottom, 4)
+                    .transition(.opacity.combined(with: .offset(y: 6)))
             }
             if let episode = library.current {
                 MiniPlayer(episode: episode) { presentation.showing = true }
                     .padding(.horizontal, 12).padding(.bottom, MiniPlayer.bottomSpacing)
+                    .transition(.opacity.combined(with: .offset(y: 10)))
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: library.queueNotice)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: library.current != nil)
     }
 }
 
@@ -313,7 +306,6 @@ private struct ManagementLink: View {
 
 private struct SettingsMenu<Options: View>: View {
     let title: String
-    @Binding var settings: Bool
     @Binding var management: Bool
     @ViewBuilder var options: () -> Options
 
@@ -321,8 +313,7 @@ private struct SettingsMenu<Options: View>: View {
         Menu {
             options()
             Divider()
-            Button { management = true } label: { menuLabel("管理", systemImage: "server.rack") }
-            Button { settings = true } label: { menuLabel("设置", systemImage: "gearshape") }
+            Button { management = true } label: { menuLabel(Management.title, systemImage: "gearshape") }
         } label: {
             Image(systemName: "ellipsis")
         }.accessibilityLabel(title)
@@ -332,7 +323,6 @@ private struct SettingsMenu<Options: View>: View {
 private struct CollectionView: View {
     @EnvironmentObject private var library: Library
     @State private var management = false
-    @Binding var settings: Bool
     var preparing = false
     @EnvironmentObject private var downloads: Downloads
     @AppStorage("libraryOldest") private var oldest = false
@@ -342,14 +332,14 @@ private struct CollectionView: View {
     var body: some View {
         Group {
             if query.isEmpty { collection }
-            else { SearchResults(settings: $settings, query: query) }
+            else { SearchResults(query: query) }
         }
         .reservingMiniPlayer()
         .background { ManagementLink(active: $management) }
         .navigationTitle("资料库").navigationBarTitleDisplayMode(.large)
         .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "节目或单集")
         .toolbar {
-            SettingsMenu(title: "资料库选项与设置", settings: $settings, management: $management) {
+            SettingsMenu(title: "资料库选项与设置", management: $management) {
                 showOrder
                 Divider()
                 Toggle(isOn: $library.downloadLatest) {
@@ -368,11 +358,11 @@ private struct CollectionView: View {
     private var collection: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                entry("节目", icon: "square.stack", count: library.feeds.count) { Subscriptions(settings: $settings) }
+                entry("节目", icon: "square.stack", count: library.feeds.count) { Subscriptions() }
                 entry("播放列表", icon: "music.note.list") { PlaylistsView() }
                 entry("收藏", icon: "heart", count: library.favorites.count) { FavoritesView() }
                 entry("置顶", icon: "pin", count: library.pinnedEpisodes.count) { PinnedView() }
-                entry("已下载", icon: "arrow.down.circle", count: downloads.readyCount) { OfflineView(settings: $settings) }
+                entry("已下载", icon: "arrow.down.circle", count: downloads.readyCount) { OfflineView() }
                 entry("最新单集", icon: "clock") { LatestView() }
                 Button { oldest.toggle() } label: {
                     HStack(spacing: 6) {
@@ -383,7 +373,7 @@ private struct CollectionView: View {
                 }.buttonStyle(.plain).accessibilityHint("更改节目排序")
                     .padding(.top, 30).padding(.bottom, 4)
                 if !preparing {
-                    ShowGrid(settings: $settings, oldest: oldest).padding(.trailing, 20)
+                    ShowGrid(oldest: oldest).padding(.trailing, 20)
                 }
             }.padding(.leading, 20).padding(.bottom, 20)
         }
@@ -409,7 +399,6 @@ private struct CollectionView: View {
 
 private struct ShowGrid: View {
     @EnvironmentObject private var library: Library
-    @Binding var settings: Bool
     let oldest: Bool
     private let columns = [GridItem(.adaptive(minimum: 138), spacing: 16)]
 
@@ -428,7 +417,7 @@ private struct ShowGrid: View {
                 }
                 ForEach(library.shows(oldest: oldest)) { feed in
                     NavigationLink {
-                        EpisodesView(settings: $settings, feed: feed)
+                        EpisodesView(feed: feed)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
                             if let latest = feed.latest { Cover(episode: latest, radius: 10).aspectRatio(1, contentMode: .fit) }
@@ -525,7 +514,6 @@ private struct LatestView: View {
 
 private struct SearchResults: View {
     @EnvironmentObject private var library: Library
-    @Binding var settings: Bool
     let query: String
     var body: some View {
         let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -542,7 +530,7 @@ private struct SearchResults: View {
             if !shows.isEmpty {
                 Section("节目") {
                     ForEach(shows) { feed in
-                        NavigationLink { EpisodesView(settings: $settings, feed: feed) } label: {
+                        NavigationLink { EpisodesView(feed: feed) } label: {
                             ShowRow(feed: feed)
                         }.firstListRow(feed.id == shows.first?.id)
                     }
@@ -575,7 +563,6 @@ struct Placeholder: View {
 private struct EpisodesView: View {
     @EnvironmentObject private var library: Library
     @State private var management = false
-    @Binding var settings: Bool
     var feed: Feed?
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("hideFinished") private var hideFinished = true
@@ -660,7 +647,10 @@ private struct EpisodesView: View {
         .refreshable { await library.refresh() }
         .toolbar {
             ToolbarItemGroup(placement: .navigationBarLeading) {
-                if feed == nil && !pins.isEmpty { pinToggle }
+                if feed == nil {
+                    more
+                    if !pins.isEmpty { pinToggle }
+                }
             }
             ToolbarItemGroup(placement: .navigationBarTrailing) {
                 if feed != nil && !pins.isEmpty && search.isEmpty { pinToggle }
@@ -672,7 +662,7 @@ private struct EpisodesView: View {
                     }
                     .accessibilityLabel(hideFinished ? "显示已完播" : "隐藏已完播")
                 }
-                more
+                if feed != nil { more }
             }
         }
         .confirmationDialog("将「\(show?.title.displayText ?? "")」的所有单集标为已完播？", isPresented: $confirm, titleVisibility: .visible) {
@@ -723,7 +713,7 @@ private struct EpisodesView: View {
                 Image(systemName: "ellipsis")
             }.accessibilityLabel("筛选和排序")
         } else {
-            SettingsMenu(title: "筛选与设置", settings: $settings, management: $management) {
+            SettingsMenu(title: "筛选与设置", management: $management) {
                 order
                 Divider()
                 AudioMixingToggle(inMenu: true)
@@ -878,9 +868,15 @@ private struct TransferStatus: View {
     }
 }
 
+private struct ActiveEpisode<Content: View>: View {
+    @ObservedObject var now: NowPlaying
+    let content: (PlaybackSnapshot) -> Content
+
+    var body: some View { content(now.state) }
+}
+
 private struct EpisodeRow: View {
     @EnvironmentObject private var library: Library
-    @EnvironmentObject private var now: NowPlaying
     @EnvironmentObject private var downloads: Downloads
     let episode: Episode
     var feed: String?
@@ -907,15 +903,24 @@ private struct EpisodeRow: View {
         return day.formatted(calendar.isDate(day, equalTo: Date(), toGranularity: .year) ? format : format.year())
     }
 
+    // 只有当前行订阅播放计时和音量，避免每秒重算所有可见行的日期和标题。
     var body: some View {
-        let selected = now.state.id == episode.id
+        if library.current?.id == episode.id {
+            ActiveEpisode(now: library.now) { row($0) }
+        } else {
+            row(nil)
+        }
+    }
+
+    private func row(_ state: PlaybackSnapshot?) -> some View {
+        let selected = state != nil
         let finished = library.finished(episode)
-        let elapsed = selected ? now.state.position : library.history.progress[episode.id]?.p ?? 0
-        let duration = selected && now.state.duration > 0 ? now.state.duration : episode.duration
+        let elapsed = state?.position ?? library.history.progress[episode.id]?.p ?? 0
+        let duration = state.flatMap { $0.duration > 0 ? $0.duration : nil } ?? episode.duration
         let remaining = elapsed > 0 && elapsed < duration && (!finished || selected)
         let item = downloads.items[episode.id]
         let size: CGFloat = dense ? 68 : 80
-        HStack(spacing: 8) {
+        return HStack(spacing: 8) {
             Button {
                 if offline, let item, !item.ready {
                     if item.error != nil { library.download(episode) }
@@ -969,7 +974,7 @@ private struct EpisodeRow: View {
             }.buttonStyle(.plain).accessibilityIdentifier("episode." + episode.id)
                 .disabled(offline && item?.ready != true && item?.error == nil)
                 .accessibilityHint(offline && item?.ready != true ? "重新下载" :
-                                    selected && now.state.playing ? "暂停播放" : finished ? "重新播放" : "播放单集")
+                                    state?.playing == true ? "暂停播放" : finished ? "重新播放" : "播放单集")
             if offline, let item, !item.ready {
                 DownloadButton(episode: episode)
             }
@@ -1039,7 +1044,6 @@ private struct ShowRow: View {
 
 private struct Subscriptions: View {
     @EnvironmentObject private var library: Library
-    @Binding var settings: Bool
     @State private var query = ""
     var body: some View {
         List {
@@ -1052,7 +1056,7 @@ private struct Subscriptions: View {
             }
             ForEach(shows) { feed in
                 NavigationLink {
-                    EpisodesView(settings: $settings, feed: feed)
+                    EpisodesView(feed: feed)
                 } label: {
                     ShowRow(feed: feed)
                 }.firstListRow(feed.id == shows.first?.id)
@@ -1066,8 +1070,9 @@ private struct Subscriptions: View {
 private struct OfflineView: View {
     @EnvironmentObject private var downloads: Downloads
     @EnvironmentObject private var library: Library
-    @Binding var settings: Bool
     @State private var clear = false
+    @State private var management = false
+
     var body: some View {
         let (ready, other) = downloads.sections
         List {
@@ -1090,6 +1095,7 @@ private struct OfflineView: View {
                 }
             }
         }.listStyle(.plain).reservingMiniPlayer().navigationTitle("已下载")
+            .background { ManagementLink(active: $management) }
             .refreshable { await library.refresh() }
             .toolbar {
                 Menu {
@@ -1099,7 +1105,7 @@ private struct OfflineView: View {
                             menuLabel("重试 \(failed.count) 个下载", systemImage: "arrow.clockwise")
                         }
                     }
-                    Button { settings = true } label: { menuLabel("下载设置", systemImage: "gearshape") }
+                    Button { management = true } label: { menuLabel("下载设置", systemImage: "gearshape") }
                     Button(role: .destructive) { clear = true } label: {
                         destructiveLabel("移除所有下载")
                     }.tint(.red).disabled(ready.isEmpty)

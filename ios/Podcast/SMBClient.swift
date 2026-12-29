@@ -185,9 +185,25 @@ struct SMBFolder {
     }
 
     func read(_ item: SMBEntry, range: Range<Int64>) async throws -> Data {
+        try Task.checkCancellation()
         switch source {
         case .smb(let manager):
-            return try await manager.contents(atPath: item.path, range: range)
+            // 视频已分段读取。大图单次请求可能达几十 MB，利用 SMB 的分段进度回调提前停读。
+            guard range.count > 512 * 1024 else {
+                return try await manager.contents(atPath: item.path, range: range)
+            }
+            // 回调在库自己的队列上，Task.isCancelled 无法取得发起方的取消状态。
+            let progress = Progress(totalUnitCount: Int64(range.count))
+            return try await withTaskCancellationHandler {
+                let data = try await manager.contents(atPath: item.path, range: range) { _, _ in
+                    !progress.isCancelled
+                }
+                // AMSMB2 提前停止时返回已读部分，不能把它交给解码器。
+                try Task.checkCancellation()
+                return data
+            } onCancel: {
+                progress.cancel()
+            }
         case .picked(let folder):
             return try folder.coordinated(item.path) { url in
                 let handle = try FileHandle(forReadingFrom: url)

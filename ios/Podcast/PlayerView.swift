@@ -16,6 +16,48 @@ private extension PlaybackSnapshot {
     var toggleIcon: String { playing ? "pause.fill" : error == nil ? "play.fill" : "arrow.clockwise" }
 }
 
+// 只动画按钮本身，保持点击区和相邻控件的布局稳定。
+struct TransportPress: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    var scale: CGFloat = 0.91
+    var turn: Double = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed
+        return configuration.label
+            .opacity(!enabled ? 0.4 : pressed ? 0.65 : 1)
+            .scaleEffect(pressed && !reduceMotion ? scale : 1)
+            .rotationEffect(.degrees(pressed && !reduceMotion ? turn : 0))
+            .animation(reduceMotion ? nil : pressed ? .easeOut(duration: 0.08) :
+                        .spring(response: 0.26, dampingFraction: 0.82), value: pressed)
+            .contentShape(Rectangle())
+    }
+}
+
+struct TransportSymbol: View {
+    let name: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @ViewBuilder var body: some View {
+        if reduceMotion { Image(systemName: name) }
+        else if #available(iOS 17, *) {
+            Image(systemName: name).contentTransition(.symbolEffect(.replace))
+                .animation(.easeOut(duration: 0.18), value: name)
+        } else {
+            ZStack { Image(systemName: name).id(name).transition(.opacity) }
+                .animation(.easeOut(duration: 0.14), value: name)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder func playerTextTransition() -> some View {
+        if #available(iOS 16, *) { contentTransition(.opacity) }
+        else { self }
+    }
+}
+
 struct PlaybackIndicator: View {
     @EnvironmentObject private var now: NowPlaying
 
@@ -34,6 +76,25 @@ struct MiniPlayer: View {
     @EnvironmentObject private var now: NowPlaying
     let episode: Episode?
     let expand: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.27, dampingFraction: 0.9)))
+    private var lift: CGFloat = 0
+
+    // 只在标题和封面上接收上推，播放与下一集仍是独立的点击区。
+    private var openGesture: some Gesture {
+        DragGesture(minimumDistance: 14, coordinateSpace: .global)
+            .updating($lift) { value, offset, _ in
+                let up = -value.translation.height
+                guard up > abs(value.translation.width) * 1.25, !reduceMotion else { return }
+                offset = 18 * up / (up + 54)
+            }
+            .onEnded { value in
+                let up = -value.translation.height
+                guard up > abs(value.translation.width) * 1.25,
+                      up > 32 || (up > 15 && value.predictedEndTranslation.height < -96) else { return }
+                expand()
+            }
+    }
 
     var body: some View {
         if let episode {
@@ -53,16 +114,20 @@ struct MiniPlayer: View {
                         Text(episode.title.displayText)
                             .font(.system(size: 16, weight: .medium))
                             .lineLimit(1)
+                            .playerTextTransition()
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.17), value: episode.id)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(height: 44)
                     .padding(.trailing, 6)
                     .contentShape(Rectangle())
                 }
+                .buttonStyle(TransportPress(scale: 0.984))
+                .simultaneousGesture(openGesture)
                 .accessibilityLabel("展开播放器，\(episode.title.displayText)")
                 .accessibilityValue(state.error ?? (state.buffering ? "正在缓冲" : clockText(state.position)))
                 Button(action: library.toggle) {
-                    Image(systemName: state.toggleIcon).frame(width: 44, height: 44)
+                    TransportSymbol(name: state.toggleIcon).frame(width: 44, height: 44)
                 }.accessibilityLabel(state.toggleLabel)
                 Button(action: library.skipToNext) {
                     Image(systemName: "forward.fill").frame(width: 52, height: 44)
@@ -72,11 +137,12 @@ struct MiniPlayer: View {
                 .disabled(library.upcoming.isEmpty)
             }
             .font(.system(size: 22))
-            .buttonStyle(.plain)
+            .buttonStyle(TransportPress())
             .padding(.horizontal, 8)
             .frame(height: Self.height)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .shadow(color: .black.opacity(0.14), radius: 12, y: 4)
+            .offset(y: -lift)
         }
     }
 }
@@ -111,12 +177,14 @@ private struct SpeedPicker: View {
 private struct PlayerArtwork: View {
     let episode: Episode
     let radius: CGFloat
+    var sizeForArtwork: ((CGSize) -> CGSize)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let key = episode.artwork?.absoluteString ?? episode.feed
         ZStack {
-            Cover(episode: episode, radius: radius, fadeIn: !reduceMotion).id(key).transition(.opacity)
+            Cover(episode: episode, radius: radius, fadeIn: !reduceMotion, sizeForArtwork: sizeForArtwork)
+                .id(key).transition(.opacity)
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: key)
     }
@@ -159,15 +227,50 @@ private struct ArtworkBounds: PreferenceKey {
     }
 }
 
+private struct PlayerPull {
+    var isDown: Bool?
+    var offset: CGFloat = 0
+    var reduceMotion = false
+}
+
+// 手柄随手指位移轻微弯曲，不改变顶部的 44pt 热区。
+private struct PlayerHandle: View {
+    let pull: GestureState<PlayerPull>
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let angle = reduceMotion ? 0 : min(1, pull.wrappedValue.offset / 42) * 12
+        HStack(spacing: -4) {
+            Capsule().frame(width: 20, height: 5)
+                .rotationEffect(.degrees(angle), anchor: .trailing)
+            Capsule().frame(width: 20, height: 5)
+                .rotationEffect(.degrees(-angle), anchor: .leading)
+        }.foregroundStyle(.white).compositingGroup().opacity(0.48).accessibilityHidden(true)
+    }
+}
+
+private struct PlayingCover: ViewModifier {
+    @EnvironmentObject private var now: NowPlaying
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let compact: Bool
+
+    func body(content: Content) -> some View {
+        let paused = !now.state.playing && !now.state.buffering
+        content
+            .scaleEffect(!reduceMotion && paused && !compact ? 0.945 : 1)
+            .animation(reduceMotion ? nil : .spring(response: 0.38, dampingFraction: 0.93), value: paused)
+    }
+}
+
 // 拖动只更新整页位移，不让播放队列跟着每一帧重新布局。
 private struct PlayerSurface: ViewModifier {
     let episode: Episode
     let insets: EdgeInsets
-    let pull: GestureState<CGFloat>
+    let pull: GestureState<PlayerPull>
     let exitOffset: CGFloat?
 
     func body(content: Content) -> some View {
-        let offset = exitOffset ?? pull.wrappedValue
+        let offset = exitOffset ?? pull.wrappedValue.offset
         content
             .background {
                 // 显式补足安全区，避免下拉离开屏幕边缘时背景突然缩短。
@@ -186,8 +289,11 @@ struct PlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingQueue = false
     @State private var showTitle = false
-    @GestureState(resetTransaction: Transaction(animation: .spring(response: 0.36, dampingFraction: 0.9)))
-    private var pull: CGFloat = 0
+    @GestureState(reset: { (state: PlayerPull, transaction: inout Transaction) in
+        if state.offset > 0 && !state.reduceMotion {
+            transaction.animation = .spring(response: 0.36, dampingFraction: 0.9)
+        }
+    }) private var pull = PlayerPull()
     @State private var exitOffset: CGFloat?
     private let thumbnail = QueueLayout.thumbnail
     private let queueInset: CGFloat = 10
@@ -199,12 +305,18 @@ struct PlayerView: View {
     // 只在顶部、封面和标题接管下拉，让队列和底部控件保留各自的手势。
     private func pullToDismiss(height: CGFloat) -> some Gesture {
         DragGesture(coordinateSpace: .global)
-            .updating($pull) { value, offset, _ in
-                offset = max(0, value.translation.height)
+            .updating($pull) { value, state, _ in
+                // 手势识别时锁定方向，横向划动中途偏下也不带动整页。
+                if state.isDown == nil {
+                    state.isDown = value.translation.height > abs(value.translation.width)
+                    state.reduceMotion = reduceMotion
+                }
+                guard state.isDown == true else { return }
+                state.offset = max(0, value.translation.height)
             }
             .onEnded { value in
                 let distance = value.translation.height
-                guard distance > abs(value.translation.width),
+                guard pull.isDown != false, distance > abs(value.translation.width),
                       distance > height * 0.45 || value.predictedEndTranslation.height > height * 0.5 else { return }
                 // 保持松手时的位置，剩余行程交给系统的全屏转场。
                 exitOffset = distance
@@ -220,6 +332,7 @@ struct PlayerView: View {
                 let extra = max(0, height - width - 352)
                 VStack(spacing: 0) {
                     Color.clear.frame(height: 44)
+                        .overlay { PlayerHandle(pull: $pull) }
                         .contentShape(Rectangle())
                         .onTapGesture { dismiss() }
                         .gesture(pullToDismiss(height: height))
@@ -228,7 +341,7 @@ struct PlayerView: View {
                         .accessibilityLabel("收起播放器")
                         .accessibilityAction { dismiss() }
                     VStack(spacing: 0) {
-                        header(episode, width: width, margin: (geo.size.width - width) / 2, height: height)
+                        header(episode, margin: (geo.size.width - width) / 2, height: height)
                         PlaybackTimeline().id(episode.id)
                         PlaybackControls().frame(height: 76 + extra * 0.35)
                         PlayerVolume().frame(height: 48 + extra * 0.15)
@@ -246,11 +359,13 @@ struct PlayerView: View {
             }
             .preferredColorScheme(.dark)
             .accessibilityAction(.escape) { dismiss() }
-            .onChange(of: episode.id) { _ in showTitle = false }
+            .onChange(of: episode.id) { _ in
+                if showTitle { withAnimation(headerAnimation) { showTitle = false } }
+            }
         }
     }
 
-    private func header(_ episode: Episode, width: CGFloat, margin: CGFloat, height: CGFloat) -> some View {
+    private func header(_ episode: Episode, margin: CGFloat, height: CGFloat) -> some View {
         ZStack(alignment: .top) {
             if showingQueue {
                 UpcomingEpisodes(inset: margin - queueInset) {
@@ -268,21 +383,18 @@ struct PlayerView: View {
                 }
                 .padding(.horizontal, -margin)
                 .padding(.bottom, -13)
-                .transition(.opacity)
+                .transition(.opacity.animation(reduceMotion ? nil : .easeOut(duration: 0.18)))
             }
             VStack(spacing: 0) {
                 // 标题按需占高，封面只用剩余空间，进度条和底部控件不参与滚动。
-                GeometryReader { geo in
-                    let side = max(1, min(width, geo.size.height))
-                    Color.clear.frame(width: side, height: side)
-                        .anchorPreference(key: ArtworkBounds.self, value: .bounds) { [.large: $0] }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-                .frame(minHeight: 64)
-                .layoutPriority(-1)
+                Color.clear
+                    .frame(minHeight: 64)
+                    .layoutPriority(-1)
+                    .anchorPreference(key: ArtworkBounds.self, value: .bounds) { [.large: $0] }
                 metadata(episode)
                     .padding(.top, 14)
                     .opacity(showingQueue ? 0 : 1)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showingQueue)
             }
             .contentShape(Rectangle())
             .simultaneousGesture(pullToDismiss(height: height))
@@ -294,10 +406,13 @@ struct PlayerView: View {
             GeometryReader { geo in
                 let frame = bounds[showingQueue ? .thumbnail : .large].map { geo[$0] }
                     ?? CGRect(x: -queueInset, y: -thumbnail, width: thumbnail, height: thumbnail)
-                PlayerArtwork(episode: episode, radius: showingQueue ? 8 : 10)
-                    .frame(width: frame.width, height: frame.height)
-                    .shadow(color: .black.opacity(showingQueue ? 0 : 0.26), radius: 20, y: 12)
-                    .position(x: frame.midX, y: frame.midY)
+                PlayerArtwork(episode: episode, radius: showingQueue ? 8 : 10) { original in
+                    showingQueue ? frame.size : AVMakeRect(aspectRatio: original, insideRect: frame).size
+                }
+                .shadow(color: .black.opacity(showingQueue ? 0 : 0.26), radius: 20, y: 12)
+                .modifier(PlayingCover(compact: showingQueue))
+                .position(x: frame.midX, y: frame.midY)
+                .animation(headerAnimation, value: showingQueue)
             }
             .padding(.horizontal, margin)
             .clipped()
@@ -328,6 +443,8 @@ struct PlayerView: View {
                     DownloadStatus(episode: episode).font(.caption)
                 }
             }
+            .playerTextTransition()
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: episode.id)
             .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
@@ -366,6 +483,7 @@ struct PlayerView: View {
                     .background(.white.opacity(showingQueue ? 0.72 : 0), in: RoundedRectangle(cornerRadius: 8))
                     .frame(width: 52, height: 44).contentShape(Rectangle())
             }
+            .buttonStyle(TransportPress())
             .accessibilityAddTraits(showingQueue ? .isSelected : [])
             .accessibilityLabel("播放队列")
             .accessibilityValue(library.upcoming.first.map { "接下来播放，" + $0.title.displayText } ?? "本集播完后停止")
@@ -394,21 +512,22 @@ private struct PlaybackControls: View {
         HStack(spacing: 0) {
             Button { library.player.seek(to: now.state.position - 10) } label: {
                 Image(systemName: "gobackward.10").frame(width: 64, height: 58)
-            }.accessibilityLabel("后退 10 秒")
+            }.buttonStyle(TransportPress(turn: -12)).accessibilityLabel("后退 10 秒")
             Spacer(minLength: 0)
             Button(action: library.toggle) {
-                Image(systemName: now.state.toggleIcon)
+                TransportSymbol(name: now.state.toggleIcon)
                     .font(.system(size: 36, weight: .semibold)).frame(width: 64, height: 58)
-            }.accessibilityLabel(now.state.toggleLabel).accessibilityIdentifier("fullPlaybackToggle")
+            }.buttonStyle(TransportPress()).accessibilityLabel(now.state.toggleLabel).accessibilityIdentifier("fullPlaybackToggle")
             Spacer(minLength: 0)
             Button { library.player.seek(to: now.state.position + 30) } label: {
                 Image(systemName: "goforward.30").frame(width: 64, height: 58)
-            }.accessibilityLabel("前进 30 秒")
+            }.buttonStyle(TransportPress(turn: 12)).accessibilityLabel("前进 30 秒")
         }.font(.system(size: 26, weight: .medium)).padding(.horizontal, 12)
     }
 }
 
 private struct PlayerTrack: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let fraction: Double
     var active = false
 
@@ -422,11 +541,12 @@ private struct PlayerTrack: View {
             .clipShape(Capsule())
         }
         .frame(height: active ? 11 : 7)
-        .animation(.easeOut(duration: 0.14), value: active)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: active)
     }
 }
 
 private struct PlaybackTimeline: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var now: NowPlaying
 
     var body: some View {
@@ -434,6 +554,7 @@ private struct PlaybackTimeline: View {
         let fraction = state.duration > 0 ? state.position / state.duration : 0
         VStack(spacing: 0) {
             PlayerTrack(fraction: fraction)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.23), value: fraction)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("播放进度")
                 .accessibilityValue(clockText(state.position))
@@ -572,6 +693,7 @@ private struct UpcomingEpisodes<Current: View>: View {
     let inset: CGFloat
     @ViewBuilder var current: () -> Current
     @EnvironmentObject private var library: Library
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var editMode = EditMode.inactive
     @State private var confirmClear = false
     @State private var adding = false
@@ -582,13 +704,13 @@ private struct UpcomingEpisodes<Current: View>: View {
             Text("接下来播放").font(.headline)
             Spacer()
             if editMode.isEditing {
-                Button("完成") { withAnimation(.easeInOut(duration: 0.18)) { editMode = .inactive } }
+                Button("完成") { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { editMode = .inactive } }
                     .frame(minWidth: 44, minHeight: 44)
             } else {
                 Menu {
                     Button { adding = true } label: { Label("添加单集", systemImage: "plus") }
                     if library.upcoming.count > 1 {
-                        Button { withAnimation(.easeInOut(duration: 0.18)) { editMode = .active } } label: {
+                        Button { withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) { editMode = .active } } label: {
                             Label("排序", systemImage: "arrow.up.arrow.down")
                         }
                     }
@@ -797,6 +919,7 @@ private struct QueuePicker: View {
 private struct VolumeAccessory: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var now: NowPlaying
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let resetColor: Color
 
     var body: some View {
@@ -819,7 +942,7 @@ private struct VolumeAccessory: View {
             }
         }
         .frame(width: boostedRange ? 52 : 20, height: 44)
-        .animation(.easeInOut(duration: 0.14), value: showReset)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: showReset)
     }
 }
 
@@ -869,11 +992,9 @@ struct AudioMixingToggle: View {
     }
 }
 
-struct SettingsView: View {
-    var inline = false
+struct SettingsSections: View {
     @EnvironmentObject private var library: Library
     @EnvironmentObject private var downloads: Downloads
-    @Environment(\.dismiss) private var dismiss
     @AppStorage("appearance") private var appearance = "auto"
     @AppStorage("automaticDownload") private var automatic = false
     @State private var presets = ""
@@ -904,18 +1025,6 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        if inline {
-            sections
-        } else {
-            NavigationView {
-                Form { sections }
-                    .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
-                    .toolbar { Button("完成") { saveRates(); dismiss() } }
-            }.navigationViewStyle(.stack)
-        }
-    }
-
-    @ViewBuilder private var sections: some View {
         Section("播放") {
             SpeedPicker().pickerStyle(.menu)
             AudioMixingToggle()
@@ -925,6 +1034,7 @@ struct SettingsView: View {
                     .keyboardType(.numbersAndPunctuation).disableAutocorrection(true)
                     .focused($editingRates).submitLabel(.done).onSubmit(saveRates)
                     .accessibilityLabel("自定义播放倍速")
+                    .onDisappear(perform: saveRates)
                 Text("用逗号分隔，填写 1 到 12 个不重复的倍速，范围为 0.5 到 4。")
                     .font(.footnote).foregroundColor(rates == nil ? .red : .secondary)
                 Button("保存倍速预设", action: saveRates)

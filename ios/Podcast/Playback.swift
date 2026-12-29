@@ -2,6 +2,73 @@ import AVFoundation
 import MediaPlayer
 import MediaToolbox
 import UIKit
+import ImageIO
+
+// 列表、播放器前景与背景、锁屏共同订阅同一张解码后的封面。
+// 主线程只管理订阅和同步内存命中，下载与 ImageIO 解码均在后台执行。
+@MainActor
+enum PodcastArtwork {
+    private static let cache: NSCache<NSURL, UIImage> = {
+        let cache = NSCache<NSURL, UIImage>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    private struct Request {
+        let task: Task<UIImage?, Never>
+        var subscribers = 0
+    }
+    private static var requests: [URL: Request] = [:]
+
+    static func cached(_ url: URL) -> UIImage? {
+        cache.object(forKey: url as NSURL)
+    }
+
+    static func image(for url: URL) async -> UIImage? {
+        guard !Task.isCancelled, ["https", "http"].contains(url.scheme) else { return nil }
+        if let image = cached(url) { return image }
+        let task = requests[url]?.task ?? Task.detached(priority: .utility) { await download(url) }
+        requests[url, default: Request(task: task)].subscribers += 1
+        return await withTaskCancellationHandler {
+            let image = await task.value
+            if requests[url]?.task == task {
+                requests[url] = nil
+                if let image, let pixels = image.cgImage {
+                    cache.setObject(image, forKey: url as NSURL, cost: pixels.bytesPerRow * pixels.height)
+                }
+            }
+            return Task.isCancelled ? nil : image
+        } onCancel: {
+            Task { @MainActor in
+                guard requests[url]?.task == task else { return }
+                requests[url]?.subscribers -= 1
+                if requests[url]?.subscribers == 0 {
+                    requests[url] = nil
+                    task.cancel()
+                }
+            }
+        }
+    }
+
+    private nonisolated static func download(_ url: URL) async -> UIImage? {
+        var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
+        request.networkServiceType = .background
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              !Task.isCancelled, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        // 服务端通常已提供小图。对直接返回的原图限制长边，避免列表滚动时全尺寸解码。
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1024,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: pixels)
+    }
+}
 
 struct Episode: Codable, Identifiable, Equatable {
     let id: String
@@ -344,7 +411,9 @@ final class Playback {
 
     func setVolume(_ value: Double) {
         guard value.isFinite else { return }
-        volume = Float(max(value, 0))
+        let clamped = min(Float(max(value, 0)), PodcastGain.maximum(mixing: mixesWithMusic))
+        guard volume != clamped else { return }
+        volume = clamped
         applyVolume()
         onChange?()
     }
@@ -419,7 +488,9 @@ final class Playback {
         seekTarget = episode.position > 0 ? episode.position : nil
         persist()
         artworkTask?.cancel()
-        artwork = nil
+        artwork = episode.artwork.flatMap(PodcastArtwork.cached).map { image in
+            MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        }
     }
 
     private func start(rewind: Bool) {
@@ -680,14 +751,11 @@ final class Playback {
     }
 
     private func fetchArtwork(_ url: URL?) {
+        guard artwork == nil, let url else { return }
         artworkTask?.cancel()
-        artwork = nil
-        guard let url, ["https", "http"].contains(url.scheme) else { return }
         artworkTask = Task { [weak self] in
-            var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-            request.networkServiceType = .background
-            guard let (data, _) = try? await URLSession.shared.data(for: request),
-                  !Task.isCancelled, let self, let image = UIImage(data: data) else { return }
+            guard let image = await PodcastArtwork.image(for: url),
+                  !Task.isCancelled, let self, self.episode?.artwork == url else { return }
             self.artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
             self.publishNowPlaying()
         }

@@ -265,9 +265,54 @@ private struct SMBLoginForm: View {
     }
 }
 
+// 排序和筛选只在目录或查询条件变化时执行。预览、旋转和切换布局直接复用结果。
+private struct SMBListing {
+    struct Query: Equatable {
+        let revision: Int
+        let newest: Bool
+        let showAll: Bool
+        let search: String
+    }
+
+    let query: Query
+    let ordered: [SMBEntry]
+    let visible: [SMBEntry]
+
+    static func prepare(_ entries: [SMBEntry], for query: Query, previous: Self?) async -> Self? {
+        guard !Task.isCancelled else { return nil }
+        let ordered: [SMBEntry]
+        if let previous, previous.query.revision == query.revision, previous.query.newest == query.newest {
+            ordered = previous.ordered
+        } else {
+            ordered = entries.sorted {
+                if $0.directory != $1.directory { return $0.directory }
+                if query.newest { return SMBEntry.newestFirst($0, $1) }
+                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+            }
+        }
+        guard !Task.isCancelled else { return nil }
+        let visible = ordered.filter {
+            (query.showAll || $0.visibleByDefault) &&
+                (query.search.isEmpty || $0.name.localizedCaseInsensitiveContains(query.search))
+        }
+        return Self(query: query, ordered: ordered, visible: visible)
+    }
+}
+
+// 以固定步长读取原数组，避免重绘时为每一列再分配一份数组。
+private struct SMBColumn: RandomAccessCollection {
+    let items: [SMBEntry]
+    let column: Int
+    let columns: Int
+    var startIndex: Int { 0 }
+    var endIndex: Int { (items.count + columns - 1 - column) / columns }
+    subscript(index: Int) -> SMBEntry { items[column + index * columns] }
+}
+
 private struct SMBDirectory: View {
     let folder: SMBFolder
     @State private var entries: [SMBEntry]?
+    @State private var listing: SMBListing?
     @State private var errorText: String?
     @State private var search = ""
     @State private var selected: SMBEntry?
@@ -283,19 +328,9 @@ private struct SMBDirectory: View {
         _entries = State(initialValue: initial)
     }
 
-    private var filtered: [SMBEntry] {
-        (entries ?? []).filter {
-            (showAll || $0.visibleByDefault) && (search.isEmpty || $0.name.localizedCaseInsensitiveContains(search))
-        }
-            .sorted {
-                if $0.directory != $1.directory { return $0.directory }
-                if newest { return SMBEntry.newestFirst($0, $1) }
-                return $0.name.localizedStandardCompare($1.name) == .orderedAscending
-            }
-    }
-
     var body: some View {
-        let visible = filtered
+        let query = SMBListing.Query(revision: refresh, newest: newest, showAll: showAll, search: search)
+        let visible = listing?.visible ?? []
         let count = grid ? min(6, max(1, columns)) : 1
         let gap: CGFloat = count >= 5 ? 5 : 10
         let column = GridItem(.flexible(minimum: 1), spacing: gap, alignment: .top)
@@ -305,7 +340,7 @@ private struct SMBDirectory: View {
                     Text(errorText).foregroundColor(.secondary)
                     Button("重试") { Task { await reload() } }
                 }.padding()
-            } else if entries == nil {
+            } else if listing == nil {
                 ProgressView("正在读取…").padding(.top, 90)
             } else if visible.isEmpty {
                 VStack(spacing: 12) {
@@ -324,7 +359,7 @@ private struct SMBDirectory: View {
                         HStack(alignment: .top, spacing: gap) {
                             ForEach(0..<count, id: \.self) { index in
                                 LazyVStack(spacing: gap + 6) {
-                                    ForEach(stride(from: index, to: visible.count, by: count).map { visible[$0] }) { item in
+                                    ForEach(SMBColumn(items: visible, column: index, columns: count)) { item in
                                         cell(item)
                                     }
                                 }.frame(maxWidth: .infinity)
@@ -372,6 +407,12 @@ private struct SMBDirectory: View {
             }
         }
         .task { if entries == nil { await reload() } }
+        .task(id: query) {
+            guard let entries, listing?.query != query else { return }
+            if let next = await SMBListing.prepare(entries, for: query, previous: listing), !Task.isCancelled {
+                listing = next
+            }
+        }
         .refreshable { await reload() }
         .fullScreenCover(item: $selected) { item in
             SMBPreview(folder: folder, item: item, visible: visible)
@@ -389,10 +430,8 @@ private struct SMBDirectory: View {
     }
 
     private func tile(_ item: SMBEntry) -> some View {
-        SMBTile(folder: folder, item: item, grid: grid, square: square, columns: columns, refresh: refresh)
-            .contentShape(Rectangle())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(item.name)
+        SMBTile(folder: folder, item: item, key: folder.thumbnailKey(item), grid: grid, square: square,
+                columns: columns, refresh: listing?.query.revision ?? refresh)
     }
 
     private func reload(refreshCovers: Bool = false) async {
@@ -410,6 +449,7 @@ private struct SMBDirectory: View {
 private struct SMBTile: View {
     let folder: SMBFolder
     let item: SMBEntry
+    let key: String
     let grid: Bool
     let square: Bool
     let columns: Int
@@ -417,13 +457,7 @@ private struct SMBTile: View {
     @State private var loaded: SMBThumbnail?
     @State private var lastRatio: CGFloat = 1
 
-    private var key: String { folder.thumbnailKey(item) }
-    private var thumbnail: UIImage? {
-        if let loaded, loaded.key == key { return loaded.image }
-        return folder.thumbnails.get(key)?.image
-    }
-
-    private var ratio: CGFloat {
+    private func ratio(_ thumbnail: UIImage?) -> CGFloat {
         guard !square else { return 1 }
         let natural = thumbnail.map { $0.size.width / max($0.size.height, 1) } ?? lastRatio
         // 超长图居中裁切，网格高度最多为列宽的 1.5 倍。大图预览仍保留完整内容。
@@ -431,15 +465,17 @@ private struct SMBTile: View {
     }
 
     var body: some View {
+        let thumbnail = loaded?.key == key ? loaded?.image : folder.thumbnails.get(key)?.image
+        let aspect = ratio(thumbnail)
         Group {
             if grid {
                 VStack(spacing: 6) {
-                    artwork.aspectRatio(ratio, contentMode: .fit)
+                    artwork(thumbnail).aspectRatio(aspect, contentMode: .fit)
                     Text(item.name).font(.caption).lineLimit(1).truncationMode(.middle)
                 }
             } else {
                 HStack(spacing: 12) {
-                    artwork.aspectRatio(ratio, contentMode: .fit).frame(width: 54, height: 54)
+                    artwork(thumbnail).aspectRatio(aspect, contentMode: .fit).frame(width: 54, height: 54)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.name).lineLimit(1).truncationMode(.middle)
                         HStack {
@@ -452,9 +488,12 @@ private struct SMBTile: View {
                 }
             }
         }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.name)
         .accessibilityValue(thumbnail == nil ? "" : "已加载缩略图")
         .task(id: key + "/\(refresh)") {
-            guard item.directory || item.photo || item.movie else { return }
+            guard item.visibleByDefault else { return }
             if let hit = folder.thumbnails.get(key) {
                 loaded = hit
             } else {
@@ -471,8 +510,9 @@ private struct SMBTile: View {
         }
     }
 
-    private var artwork: some View {
-        Color(uiColor: .secondarySystemBackground)
+    private func artwork(_ thumbnail: UIImage?) -> some View {
+        let shape = RoundedRectangle(cornerRadius: grid && columns < 5 ? 10 : 6, style: .continuous)
+        return Color(uiColor: .secondarySystemBackground)
             .overlay {
                 if let thumbnail {
                     Image(uiImage: thumbnail).resizable().scaledToFill()
@@ -481,7 +521,12 @@ private struct SMBTile: View {
                         .foregroundColor(item.directory ? .podcast : .secondary)
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: grid && columns < 5 ? 10 : 6, style: .continuous))
+            .clipShape(shape)
+            .overlay {
+                if item.ext == "pdf", thumbnail != nil {
+                    shape.strokeBorder(.primary.opacity(0.14), lineWidth: 0.5)
+                }
+            }
             .overlay(alignment: .bottomTrailing) {
                 if item.directory && thumbnail != nil {
                     Image(systemName: "folder.fill").font(.caption.bold()).foregroundColor(.white)
@@ -490,6 +535,11 @@ private struct SMBTile: View {
                 } else if item.movie {
                     Image(systemName: "play.circle.fill").foregroundColor(.white)
                         .background(Circle().fill(.black.opacity(0.4))).padding(5)
+                } else if item.ext == "pdf", thumbnail != nil {
+                    Text("PDF").font(.system(size: grid ? 10 : 8, weight: .bold))
+                        .foregroundColor(.white).padding(.horizontal, 4).padding(.vertical, 2)
+                        .background(.black.opacity(0.64), in: RoundedRectangle(cornerRadius: 4))
+                        .padding(4).accessibilityHidden(true)
                 }
             }
     }

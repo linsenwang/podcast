@@ -2,6 +2,7 @@ import SwiftUI
 @preconcurrency import AVFoundation
 import AVKit
 import QuickLook
+import PDFKit
 import ImageIO
 import CryptoKit
 
@@ -79,7 +80,8 @@ private func photoImage(_ folder: SMBFolder, _ item: SMBEntry, pixels: Int) asyn
     func decode(_ data: Data, embedded: Bool) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageIfAbsent: !embedded,
+            // 全屏查看时从原始图像降采样，不能沿用文件自带的小尺寸 EXIF 预览。
+            kCGImageSourceCreateThumbnailFromImageAlways: !embedded,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
             kCGImageSourceThumbnailMaxPixelSize: pixels
@@ -87,15 +89,22 @@ private func photoImage(_ folder: SMBFolder, _ item: SMBEntry, pixels: Int) asyn
         guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
         return UIImage(cgImage: cg)
     }
-    // 先尝试 JPEG 的 EXIF 内嵌缩略图，避免一次读完整张原片。
+    // 先尝试 JPEG 的 EXIF 内嵌缩略图。未命中时只读余下部分，不重复下载文件头。
+    var data = Data()
     if pixels <= 480, item.size > 512 * 1024, ["jpg", "jpeg"].contains(item.ext) {
-        let header: Data = try await folder.read(item, range: 0..<131072)
-        if let image = decode(header, embedded: true) { return image }
+        data = try await folder.read(item, range: 0..<131072)
+        try Task.checkCancellation()
+        if let image = decode(data, embedded: true) { return image }
     }
     guard item.size > 0 else { throw SMBError.unreadable }
     guard item.size <= 64 * 1024 * 1024 else { throw SMBError.tooLarge }
-    try Task.checkCancellation()
-    let data: Data = try await folder.read(item, range: 0..<item.size)
+    if data.isEmpty {
+        data = try await folder.read(item, range: 0..<item.size)
+    } else {
+        let tail = try await folder.read(item, range: Int64(data.count)..<item.size)
+        try Task.checkCancellation()
+        data.append(tail)
+    }
     try Task.checkCancellation()
     guard let image = decode(data, embedded: false) else { throw SMBError.unreadable }
     return image
@@ -140,7 +149,7 @@ extension SMBFolder {
 
 actor SMBThumbnails {
     static let shared = SMBThumbnails()
-    private static let noMedia = Data("no-photo-or-video".utf8)
+    private static let noMedia = Data("no-photo-video-or-pdf".utf8)
     private let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("SMBThumbnails", isDirectory: true)
 
@@ -148,7 +157,7 @@ actor SMBThumbnails {
         let folder: SMBFolder
         let item: SMBEntry
         let key: String
-        var running = false
+        var work: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<SMBThumbnail?, Never>] = [:]
 
         init(_ folder: SMBFolder, _ item: SMBEntry, _ key: String) {
@@ -185,7 +194,7 @@ actor SMBThumbnails {
         guard folder.cache, !Task.isCancelled else { return nil }
         let url = location.appendingPathComponent(digest(key))
         guard let data = try? Data(contentsOf: url) else { return nil }
-        // 2.2.2 的零字节记录只表示没有图片，仍需检查一次是否有视频。
+        // 旧版的空目录标记未检查 PDF，仅复用新版标记。
         if data == noMedia { return SMBThumbnail(key, nil) }
         guard !data.isEmpty else { return nil }
         guard let image = UIImage(data: data) else { return nil }
@@ -225,10 +234,18 @@ actor SMBThumbnails {
     private func cancel(_ id: String, _ waiter: UUID) {
         guard let request = requests[id] else { return }
         request.waiters.removeValue(forKey: waiter)?.resume(returning: nil)
-        // 已开始的读取继续填充缓存。尚未开始且已离屏的项目直接出队。
-        if request.waiters.isEmpty && !request.running {
+        guard request.waiters.isEmpty else { return }
+        if request.work == nil {
             requests[id] = nil
             pending.removeAll { $0 == id }
+        } else {
+            // 给短距离回滚留出复用窗口，滑远后让大图和视频及时释放读取名额。
+            Task {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard requests[id] === request, request.waiters.isEmpty else { return }
+                requests[id] = nil
+                request.work?.cancel()
+            }
         }
     }
 
@@ -237,8 +254,7 @@ actor SMBThumbnails {
             let id = pending.removeFirst()
             guard let request = requests[id] else { continue }
             active += 1
-            request.running = true
-            Task {
+            request.work = Task {
                 let value = await Self.generate(request, in: cacheDirectory(request.folder.identity))
                 active -= 1
                 startNext()
@@ -255,16 +271,37 @@ actor SMBThumbnails {
         }
     }
 
+    // 照片优先，其次视频，只有文档时用 PDF 首页。每类最多保留最新四项。
+    private static func coverCandidates(_ entries: [SMBEntry]) -> [SMBEntry] {
+        var photos: [SMBEntry] = [], movies: [SMBEntry] = [], documents: [SMBEntry] = []
+        func add(_ entry: SMBEntry, to candidates: inout [SMBEntry]) {
+            if candidates.count == 4, !SMBEntry.newestFirst(entry, candidates[3]) { return }
+            let index = candidates.firstIndex { SMBEntry.newestFirst(entry, $0) } ?? candidates.count
+            candidates.insert(entry, at: index)
+            if candidates.count > 4 { candidates.removeLast() }
+        }
+        for entry in entries {
+            if entry.photo { add(entry, to: &photos) }
+            else if photos.isEmpty && entry.movie { add(entry, to: &movies) }
+            else if photos.isEmpty && movies.isEmpty && entry.ext == "pdf" { add(entry, to: &documents) }
+        }
+        if !photos.isEmpty { return photos }
+        return movies.isEmpty ? documents : movies
+    }
+
     private static func generate(_ request: Request, in location: URL) async -> SMBThumbnail? {
         let folder = request.folder, item = request.item, key = request.key
+        guard !Task.isCancelled else { return nil }
+        if let hit = folder.thumbnails.get(key) { return hit }
         if item.directory {
             let child = folder.child(item)
             // 父目录已连上该共享，无需为每张封面再做一次网络握手。
             guard let entries = try? await child.list(alreadyConnected: !folder.share.isEmpty) else { return nil }
-            let photos = entries.filter(\.photo)
-            let candidates = (photos.isEmpty ? entries.filter(\.movie) : photos).sorted(by: SMBEntry.newestFirst)
+            guard !Task.isCancelled else { return nil }
+            let candidates = coverCandidates(entries)
             if candidates.isEmpty { return SMBThumbnail(key, nil) }
-            for entry in candidates.prefix(4) {
+            for entry in candidates {
+                guard !Task.isCancelled else { return nil }
                 let childKey = child.thumbnailKey(entry)
                 if let cached = await local(child, childKey, in: location), let image = cached.image {
                     child.thumbnails.insert(cached)
@@ -287,6 +324,8 @@ actor SMBThumbnails {
             let stream = SMBStream(folder, item)
             image = try? await stream.poster()
             withExtendedLifetime(stream) {}
+        } else if item.ext == "pdf" {
+            image = await PDFCoverSource(folder, item).thumbnail()
         } else {
             image = try? await photoImage(folder, item, pixels: 420)
         }
@@ -343,6 +382,7 @@ actor SMBThumbnails {
         generation += 1
         for (key, request) in requests where request.folder.identity == id {
             requests[key] = nil
+            request.work?.cancel()
             for waiter in request.waiters.values { waiter.resume(returning: nil) }
         }
         pending.removeAll { requests[$0] == nil }
@@ -356,11 +396,18 @@ struct SMBPreview: View {
     let siblings: [SMBEntry]
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var library: Library
+    @StateObject private var orientation = MovieOrientation()
+    @State private var speed: Float = 1
     @State private var page: Int
     @State private var zoomedPages: Set<Int> = []
     @State private var stream: SMBStream?
     @State private var player: AVPlayer?
     @State private var localURL: URL?
+    @State private var pdf: PDFDocument?
+    @State private var pdfControls = false
+    @AppStorage("smb.pdf.dark") private var pdfDark = false
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var failure: String?
 
     init(folder: SMBFolder, item: SMBEntry, visible: [SMBEntry]) {
@@ -373,7 +420,12 @@ struct SMBPreview: View {
     var body: some View {
         ZStack {
             if let failure {
-                Text(failure).padding()
+                VStack(spacing: 18) {
+                    Text(failure).multilineTextAlignment(.center)
+                    if item.movie {
+                        Button("重试") { play(currentMovie) }.buttonStyle(.bordered)
+                    }
+                }.padding()
             } else if item.photo {
                 TabView(selection: $page) {
                     ForEach(siblings.indices, id: \.self) { index in
@@ -385,8 +437,11 @@ struct SMBPreview: View {
                 }.tabViewStyle(.page(indexDisplayMode: .never)).ignoresSafeArea()
             } else if let player {
                 Group {
-                    if item.movie { SMBMoviePlayer(player: player, step: stepMovie) { dismiss() } }
-                    else { VideoPlayer(player: player) }
+                    if item.movie {
+                        SMBMoviePlayer(player: player, entry: currentMovie, folder: folder,
+                                       before: movie(at: page - 1), after: movie(at: page + 1),
+                                       orientation: orientation, speed: $speed, step: stepMovie) { dismiss() }
+                    } else { VideoPlayer(player: player) }
                 }
                     .onReceive(player.publisher(for: \.currentItem?.status)) { status in
                         if self.player === player, status == .failed { failure = player.currentItem?.error?.localizedDescription ?? "无法播放这个格式。" }
@@ -397,6 +452,12 @@ struct SMBPreview: View {
                         failure = "播放中断，请检查网络后重新打开。"
                     }
                     .id(ObjectIdentifier(player))
+            } else if let pdf {
+                SMBPDFView(document: pdf) { pdfControls.toggle() }
+                    // 以 0.5 为中心反转 RGB，再转回色相。保持同一个 PDFView 的页码和缩放。
+                    .contrast(pdfDark ? -1 : 1)
+                    .hueRotation(.degrees(pdfDark ? 180 : 0))
+                    .ignoresSafeArea()
             } else if let localURL {
                 SMBQuickLook(url: localURL)
             } else {
@@ -414,14 +475,40 @@ struct SMBPreview: View {
                 return
             }
             let dx = drag.translation.width, dy = drag.translation.height
-            // 侧滑退出也适用于放大的图片和可上下滚动的文档。
+            guard !zoomedPages.contains(page) else { return }
             if drag.startLocation.x < 24, dx > 80, dx > abs(dy) * 1.5 {
                 dismiss()
                 return
             }
-            guard !zoomedPages.contains(page), dy > 85, dy > abs(dx) * 1.5 else { return }
+            guard dy > 85, dy > abs(dx) * 1.5 else { return }
             if localURL == nil || drag.startLocation.y < 80 { dismiss() }
         })
+        .overlay(alignment: .top) {
+            if item.ext == "pdf" && (pdf == nil || pdfControls || voiceOver) {
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.backward").frame(width: 44, height: 44)
+                            .background(.black.opacity(0.65), in: Circle())
+                    }
+                    .accessibilityLabel("返回文件列表")
+                    .accessibilityIdentifier("smb.pdf.back")
+                    Spacer()
+                    if pdf != nil {
+                        Button { pdfDark.toggle() } label: {
+                            Image(systemName: pdfDark ? "sun.max.fill" : "moon.fill")
+                                .frame(width: 44, height: 44)
+                                .background(.black.opacity(0.65), in: Circle())
+                        }
+                        .accessibilityLabel(pdfDark ? "切换到浅色模式" : "切换到深色模式")
+                        .accessibilityIdentifier("smb.pdf.theme")
+                    }
+                }
+                .buttonStyle(.plain).font(.body.weight(.semibold))
+                .padding(.horizontal, 14).padding(.top, 8)
+                .transition(.opacity)
+            }
+        }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: pdfControls)
         .accessibilityAction(.escape) { dismiss() }
         .preferredColorScheme(.dark).foregroundColor(.white)
         .task {
@@ -433,12 +520,19 @@ struct SMBPreview: View {
             }
         }
         .onDisappear {
+            orientation.restore()
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             stream = nil
             if let localURL { try? FileManager.default.removeItem(at: localURL.deletingLastPathComponent()) }
         }
     }
+
+    private func movie(at index: Int) -> SMBEntry? {
+        siblings.indices.contains(index) ? siblings[index] : nil
+    }
+
+    private var currentMovie: SMBEntry { movie(at: page) ?? item }
 
     private func stepMovie(_ direction: Int) {
         let next = page + direction
@@ -456,7 +550,7 @@ struct SMBPreview: View {
         let next = AVPlayer(playerItem: AVPlayerItem(asset: source.asset))
         if library.now.state.playing { library.toggle() }
         player = next
-        next.play()
+        if speed == 1 { next.play() } else { next.playImmediately(atRate: speed) }
     }
 
     private func openDocument() async {
@@ -467,7 +561,14 @@ struct SMBPreview: View {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             try await folder.download(item, to: url)
             try Task.checkCancellation()
-            guard QLPreviewController.canPreview(url as NSURL) else {
+            if item.ext == "pdf" {
+                guard let document = PDFDocument(url: url), document.isLocked || document.pageCount > 0 else {
+                    try? FileManager.default.removeItem(at: dir)
+                    failure = "无法打开这个 PDF 文件。"
+                    return
+                }
+                pdf = document
+            } else if !QLPreviewController.canPreview(url as NSURL) {
                 try? FileManager.default.removeItem(at: dir)
                 failure = "系统暂不支持预览这个格式。"
                 return
@@ -489,44 +590,115 @@ private func finishMovieDrag(_ delta: CGSize, step: (Int) -> Void, close: () -> 
     }
 }
 
-// 单独变换视频图层。播放、拖动进度和暂停时始终复用同一个 AVPlayer。
+// 方向属于本次预览，切换文件时不随 AVPlayer 重建。只操作画布所在的窗口。
+@MainActor
+private final class MovieOrientation: ObservableObject {
+    weak var window: UIWindow?
+    @Published private(set) var manualLandscape: Bool?
+    private var original: UIInterfaceOrientationMask?
+    private var pending: Task<Void, Never>?
+
+    func turn(landscape: Bool) {
+        pending?.cancel()
+        if manualLandscape != nil {
+            manualLandscape = nil
+            return
+        }
+        guard #available(iOS 16, *), let scene = window?.windowScene else {
+            manualLandscape = landscape
+            return
+        }
+        let target: UIInterfaceOrientationMask = landscape ? .landscape : .portrait
+        if original == nil {
+            original = scene.interfaceOrientation.isLandscape ? .landscape : .portrait
+        }
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations: target)) { _ in }
+        // 方向锁定或系统拒绝旋转时，在当前播放器内转动画面和控制层。
+        pending = Task { [weak self, weak scene] in
+            do { try await Task.sleep(nanoseconds: 650_000_000) } catch { return }
+            guard let scene, scene.interfaceOrientation.isLandscape != landscape else { return }
+            self?.manualLandscape = landscape
+        }
+    }
+
+    func restore() {
+        pending?.cancel()
+        if #available(iOS 16, *), let scene = window?.windowScene, let original {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: original)) { _ in }
+        }
+        original = nil
+    }
+}
+
+private struct MovieSystemOverlays: ViewModifier {
+    let controls: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if #available(iOS 16, *) {
+            content.persistentSystemOverlays(controls ? .automatic : .hidden)
+        } else {
+            content
+        }
+    }
+}
+
+// 旋转、缩放和拖动只改变布局，保留同一个播放器和播放位置。
 private struct SMBMoviePlayer: View {
     let player: AVPlayer
+    let entry: SMBEntry
+    let folder: SMBFolder
+    let before: SMBEntry?
+    let after: SMBEntry?
+    @ObservedObject var orientation: MovieOrientation
+    @Binding var speed: Float
     let step: (Int) -> Void
     let close: () -> Void
-    @State private var controls = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @State private var controls = true
     @State private var playing = true
     @State private var elapsed = 0.0
     @State private var duration = 0.0
     @State private var scrubbing = false
+    @State private var seekID: UUID?
     @State private var lastTouch = Date()
-    @State private var speed: Float = 1
     @State private var choosingSpeed = false
     @State private var ended = false
     @State private var manuallyPaused = false
+    @State private var waiting = true
+    @State private var spinner = false
+    @State private var zoomed = false
+    @State private var zoomCommand = 0
     @AppStorage("smbLoopMovie") private var loop = true
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            VideoCanvas(player: player, step: step, close: close) {
-                lastTouch = Date()
-                controls.toggle()
-            }.ignoresSafeArea()
-            if controls {
-                transport
-                    .padding(.horizontal, 16).padding(.bottom, 8)
-                    .background(LinearGradient(colors: [.clear, .black.opacity(0.8)],
-                                               startPoint: .top, endPoint: .bottom).ignoresSafeArea())
-                    .transition(.opacity)
-            }
+        GeometryReader { proxy in
+            let size = proxy.size
+            let wide = size.width > size.height
+            let landscape = orientation.manualLandscape ?? wide
+            let rotated = landscape != wide
+            surface(landscape: landscape)
+                .frame(width: rotated ? size.height : size.width, height: rotated ? size.width : size.height)
+                .rotationEffect(.degrees(rotated ? (landscape ? 90 : -90) : 0))
+                .position(x: size.width / 2, y: size.height / 2)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.27), value: orientation.manualLandscape)
         }
-        .animation(.easeOut(duration: 0.16), value: controls)
+        .modifier(MovieSystemOverlays(controls: controls))
         .onReceive(player.publisher(for: \.rate)) { playing = $0 != 0 }
+        .onReceive(player.publisher(for: \.timeControlStatus)) { status in
+            waiting = status == .waitingToPlayAtSpecifiedRate
+        }
+        .task(id: waiting) {
+            spinner = false
+            guard waiting else { return }
+            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            spinner = true
+        }
         .onReceive(NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime,
                                                          object: player.currentItem)
             .receive(on: DispatchQueue.main)) { notification in
             guard let item = notification.object as? AVPlayerItem, item === player.currentItem else { return }
-            if loop && !manuallyPaused && !scrubbing {
+            if loop && !manuallyPaused && !scrubbing && seekID == nil {
                 elapsed = 0
                 player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
                 player.playImmediately(atRate: speed)
@@ -535,16 +707,80 @@ private struct SMBMoviePlayer: View {
                 controls = true
             }
         }
-        .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { now in
-            if let seconds = player.currentItem?.duration.seconds, seconds.isFinite { duration = seconds }
-            guard controls, !scrubbing else { return }
-            let current = player.currentTime().seconds
-            if current.isFinite { elapsed = max(0, current) }
-            if playing && !choosingSpeed && now.timeIntervalSince(lastTouch) > 3.5 { controls = false }
-        }
     }
 
-    private var transport: some View {
+    private func surface(landscape: Bool) -> some View {
+        ZStack {
+            VideoCanvas(player: player, folder: folder, entry: entry, before: before, after: after,
+                        orientation: orientation, zoomCommand: zoomCommand, zoomed: $zoomed,
+                        step: step, close: close) {
+                lastTouch = Date()
+                controls.toggle()
+            }.ignoresSafeArea()
+            if spinner { ProgressView().tint(.white).allowsHitTesting(false) }
+            if controls {
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        TimelineView(.everyMinute) { context in
+                            Text(context.date, style: .time)
+                                .font(.body.weight(.semibold)).monospacedDigit()
+                                .padding(.horizontal, 12).frame(height: 36)
+                                .background(.black.opacity(0.46), in: Capsule())
+                                .accessibilityIdentifier("smb.video.clock")
+                        }.allowsHitTesting(false)
+                        Spacer(minLength: 0)
+                        HStack(spacing: 0) {
+                            Button {
+                                lastTouch = Date()
+                                zoomCommand += 1
+                            } label: {
+                                Image(systemName: zoomed ? "rectangle.compress.vertical" : "aspectratio")
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel(zoomed ? "恢复适屏" : "铺满屏幕")
+                            .accessibilityIdentifier("smb.video.fit")
+                            Button {
+                                lastTouch = Date()
+                                loop.toggle()
+                            } label: {
+                                Image(systemName: loop ? "repeat.1" : "repeat")
+                                    .foregroundColor(loop ? .white : .white.opacity(0.6))
+                                    .frame(width: 44, height: 44).contentShape(Rectangle())
+                            }
+                            .accessibilityLabel("单集循环")
+                            .accessibilityValue(loop ? "已开启" : "已关闭")
+                            AirPlay().frame(width: 44, height: 44)
+                        }.font(.body.weight(.medium))
+                            .padding(.horizontal, 4).background(.black.opacity(0.46), in: Capsule())
+                    }.padding(.horizontal, 14).padding(.top, 8)
+                    Spacer(minLength: 0)
+                    transport(landscape: landscape)
+                        .padding(.horizontal, 16).padding(.bottom, 8).padding(.top, 32)
+                        .background(LinearGradient(colors: [.clear, .black.opacity(0.72), .black.opacity(0.86)],
+                                                   startPoint: .top, endPoint: .bottom).ignoresSafeArea())
+                }.tint(.white).foregroundColor(.white)
+                    .transition(.opacity)
+                    .onAppear { updateTime() }
+                    .onReceive(Timer.publish(every: 0.25, on: .main, in: .common).autoconnect()) { now in
+                        guard !scrubbing, seekID == nil else { return }
+                        updateTime()
+                        if playing && !waiting && !voiceOver && !choosingSpeed && now.timeIntervalSince(lastTouch) > 3.5 {
+                            controls = false
+                        }
+                    }
+            }
+        }.animation(reduceMotion ? nil : .easeOut(duration: 0.17), value: controls)
+    }
+
+    private func updateTime() {
+        if let seconds = player.currentItem?.duration.seconds, seconds.isFinite, seconds != duration {
+            duration = seconds
+        }
+        let current = player.currentTime().seconds
+        if current.isFinite, current != elapsed { elapsed = max(0, current) }
+    }
+
+    private func transport(landscape: Bool) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Text(clockText(elapsed))
@@ -553,21 +789,11 @@ private struct SMBMoviePlayer: View {
                     if !editing { seek(elapsed) }
                 }.disabled(duration <= 0).accessibilityLabel("视频进度")
                 Text(clockText(duration))
-                Button {
-                    lastTouch = Date()
-                    loop.toggle()
-                } label: {
-                    Image(systemName: loop ? "repeat.1" : "repeat")
-                        .font(.body.weight(.medium))
-                        .foregroundColor(loop ? .white : .white.opacity(0.6))
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel("单集循环")
-                .accessibilityValue(loop ? "已开启" : "已关闭")
-            }.font(.caption.monospacedDigit())
-            HStack(spacing: 16) {
+            }.font(.caption.monospacedDigit()).lineLimit(1)
+            HStack(spacing: 0) {
                 Button { choosingSpeed = true } label: {
                     Text(String(format: "%g×", speed)).font(.subheadline.bold()).frame(width: 48, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .onChange(of: choosingSpeed) { _ in lastTouch = Date() }
                 .confirmationDialog("播放倍速", isPresented: $choosingSpeed) {
@@ -580,44 +806,76 @@ private struct SMBMoviePlayer: View {
                     Button("取消", role: .cancel) {}
                 }
                 Spacer(minLength: 0)
-                Button { seek(elapsed - 10) } label: { Image(systemName: "gobackward.10") }
-                    .accessibilityLabel("后退十秒")
+                HStack(spacing: 18) {
+                    Button { seek(elapsed - 10) } label: {
+                        Image(systemName: "gobackward.10").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(TransportPress(turn: -12)).accessibilityLabel("后退十秒")
+                    Button {
+                        lastTouch = Date()
+                        manuallyPaused = playing
+                        if playing { player.pause() }
+                        else {
+                            if ended { seek(0) }
+                            player.playImmediately(atRate: speed)
+                        }
+                    } label: {
+                        TransportSymbol(name: playing ? "pause.fill" : "play.fill").font(.title)
+                            .frame(width: 48, height: 48).contentShape(Rectangle())
+                    }.buttonStyle(TransportPress()).accessibilityLabel(playing ? "暂停视频" : "播放视频")
+                    Button { seek(elapsed + 10) } label: {
+                        Image(systemName: "goforward.10").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }.buttonStyle(TransportPress(turn: 12)).accessibilityLabel("前进十秒")
+                }
+                Spacer(minLength: 0)
                 Button {
                     lastTouch = Date()
-                    manuallyPaused = playing
-                    if playing { player.pause() }
-                    else {
-                        if ended { seek(0) }
-                        player.playImmediately(atRate: speed)
-                    }
+                    orientation.turn(landscape: !landscape)
                 } label: {
-                    Image(systemName: playing ? "pause.fill" : "play.fill").frame(width: 44, height: 44)
-                }.accessibilityLabel(playing ? "暂停视频" : "播放视频")
-                Button { seek(elapsed + 10) } label: { Image(systemName: "goforward.10") }
-                    .accessibilityLabel("前进十秒")
-                Spacer(minLength: 0)
-                AirPlay().frame(width: 48, height: 44)
+                    Image(systemName: landscape ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                        .font(.title3.weight(.semibold)).frame(width: 48, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel(landscape ? "退出横屏全屏" : "横屏全屏")
+                .accessibilityIdentifier("smb.video.fullscreen")
             }.font(.title2)
-        }.tint(.white)
+        }
     }
 
     private func seek(_ time: Double) {
         lastTouch = Date()
         ended = false
         elapsed = min(max(0, time), duration)
-        player.seek(to: CMTime(seconds: elapsed, preferredTimescale: 600))
+        let id = UUID()
+        seekID = id
+        // 默认容差可能在关键帧稀疏的视频上偏出数秒。只在松开滑块时精确定位。
+        let target = CMTime(seconds: elapsed, preferredTimescale: 600)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { finished in
+            DispatchQueue.main.async {
+                guard seekID == id else { return }
+                if finished && !scrubbing { updateTime() }
+                seekID = nil
+            }
+        }
     }
 }
 
 private struct VideoCanvas: UIViewRepresentable {
     let player: AVPlayer
+    let folder: SMBFolder
+    let entry: SMBEntry
+    let before: SMBEntry?
+    let after: SMBEntry?
+    let orientation: MovieOrientation
+    let zoomCommand: Int
+    @Binding var zoomed: Bool
     let step: (Int) -> Void
     let close: () -> Void
     let toggle: () -> Void
 
     func makeUIView(context: Context) -> Canvas {
         let view = Canvas()
-        view.video.player = player
+        view.orientation = orientation
+        view.accessibilityLabel = entry.name
+        view.load(player, poster: folder.thumbnails.get(folder.thumbnailKey(entry))?.image)
         return view
     }
 
@@ -625,27 +883,64 @@ private struct VideoCanvas: UIViewRepresentable {
         view.step = step
         view.close = close
         view.toggle = toggle
+        view.neighbor = { direction in
+            guard let target = direction < 0 ? before : after else { return (false, nil) }
+            return (true, folder.thumbnails.get(folder.thumbnailKey(target))?.image)
+        }
+        view.zoomChanged = { zoomed = $0 }
+        if view.command != zoomCommand {
+            view.command = zoomCommand
+            DispatchQueue.main.async { [weak view] in view?.toggleFill() }
+        }
     }
 
-    static func dismantleUIView(_ view: Canvas, coordinator: ()) { view.video.player = nil }
+    static func dismantleUIView(_ view: Canvas, coordinator: ()) { view.unload() }
 
     final class Canvas: UIView {
-        let video = AVPlayerLayer()
+        weak var orientation: MovieOrientation?
         var step: ((Int) -> Void)?
         var close: (() -> Void)?
         var toggle: (() -> Void)?
-        private var zoom: CGFloat = 1
+        var neighbor: ((Int) -> (Bool, UIImage?))?
+        var zoomChanged: ((Bool) -> Void)?
+        var command = 0
+
+        private let track = UIView()
+        private let neighborView = UIImageView()
+        private let poster = UIImageView()
+        private let video = AVPlayerLayer()
+        private var ready: NSKeyValueObservation?
+        private var zoom: CGFloat = 1 {
+            didSet { if (oldValue > 1) != (zoom > 1) { zoomChanged?(zoom > 1) } }
+        }
         private var offset = CGPoint.zero
         private var pinchAnchor = CGPoint.zero
         private var startZoom: CGFloat = 1
         private var panStart = CGPoint.zero
-        private var previousSize = CGSize.zero
+        private var fitted = CGSize.zero
+        private enum Drag { case horizontal, down, pan }
+        private var drag: Drag?
+        private var adjacent = 0
+        private var canStep = false
+        private var completing = false
 
         override init(frame: CGRect) {
             super.init(frame: frame)
             clipsToBounds = true
+            isAccessibilityElement = true
+            accessibilityIdentifier = "smb.video.canvas"
+            accessibilityTraits = [.image, .button]
+            accessibilityHint = "轻点显示或隐藏控制，左右滑动换片，下滑返回"
+            track.isUserInteractionEnabled = false
+            addSubview(track)
             video.videoGravity = .resizeAspect
-            layer.addSublayer(video)
+            track.layer.addSublayer(video)
+            for image in [poster, neighborView] {
+                image.contentMode = .scaleAspectFit
+                image.backgroundColor = .black
+                track.addSubview(image)
+            }
+            neighborView.isHidden = true
             addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
             let drag = UIPanGestureRecognizer(target: self, action: #selector(pan))
             drag.maximumNumberOfTouches = 1
@@ -659,46 +954,104 @@ private struct VideoCanvas: UIViewRepresentable {
         }
         required init?(coder: NSCoder) { fatalError() }
 
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            if bounds.size != previousSize {
-                if previousSize.width > 0, previousSize.height > 0 {
-                    offset.x *= bounds.width / previousSize.width
-                    offset.y *= bounds.height / previousSize.height
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if let window { orientation?.window = window }
+        }
+
+        func load(_ player: AVPlayer, poster image: UIImage?) {
+            poster.image = image
+            video.player = player
+            ready = video.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
+                guard layer.isReadyForDisplay else { return }
+                DispatchQueue.main.async {
+                    guard let self, self.video.isReadyForDisplay else { return }
+                    self.ready = nil
+                    self.setNeedsLayout()
+                    UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.14) {
+                        self.poster.alpha = 0
+                    } completion: { _ in self.poster.image = nil }
                 }
-                previousSize = bounds.size
-                apply()
             }
         }
 
-        private func apply() {
-            // 只在画面超出窗口的方向允许平移。
+        func unload() {
+            ready = nil
+            video.player = nil
+            step = nil
+            close = nil
+            toggle = nil
+            neighbor = nil
+            zoomChanged = nil
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard bounds.width > 0, bounds.height > 0 else { return }
             let size = video.player?.currentItem?.presentationSize ?? .zero
-            let fit = size.width > 0 && size.height > 0 ? AVMakeRect(aspectRatio: size, insideRect: bounds) : bounds
-            let x = max(0, fit.width * zoom - bounds.width) / 2
-            let y = max(0, fit.height * zoom - bounds.height) / 2
+            let next = size.width > 0 && size.height > 0
+                ? AVMakeRect(aspectRatio: size, insideRect: bounds).size : bounds.size
+            if fitted.width > 0, fitted.height > 0, next != fitted {
+                // 同一个视频坐标在旋转前后尽量留在屏幕中心。
+                offset.x *= next.width / fitted.width
+                offset.y *= next.height / fitted.height
+            }
+            fitted = next
+            track.bounds = bounds
+            track.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            poster.frame = bounds
+            apply()
+        }
+
+        private func apply(animated: Bool = false) {
+            let x = max(0, fitted.width * zoom - bounds.width) / 2
+            let y = max(0, fitted.height * zoom - bounds.height) / 2
             offset.x = min(x, max(-x, offset.x))
             offset.y = min(y, max(-y, offset.y))
+            let animate = animated && !UIAccessibility.isReduceMotionEnabled
+            let current = video.presentation() ?? video
+            let position = current.position
+            let transform = current.transform
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             video.bounds = CGRect(origin: .zero, size: bounds.size)
             video.position = CGPoint(x: bounds.midX + offset.x, y: bounds.midY + offset.y)
             video.setAffineTransform(CGAffineTransform(scaleX: zoom, y: zoom))
+            if animate {
+                let move = CABasicAnimation(keyPath: "position")
+                move.fromValue = position
+                let scale = CABasicAnimation(keyPath: "transform")
+                scale.fromValue = NSValue(caTransform3D: transform)
+                let group = CAAnimationGroup()
+                group.animations = [move, scale]
+                group.duration = 0.22
+                group.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                video.add(group, forKey: "zoom")
+            }
             CATransaction.commit()
         }
 
-        private func reset() {
+        private func reset(animated: Bool = false) {
             zoom = 1
             offset = .zero
-            apply()
+            apply(animated: animated)
+        }
+
+        func toggleFill() {
+            guard zoom == 1 else { reset(animated: true); return }
+            guard fitted.width > 0, fitted.height > 0 else { return }
+            let fill = max(bounds.width / fitted.width, bounds.height / fitted.height)
+            zoom = fill > 1.01 ? min(8, fill) : 1.5
+            apply(animated: true)
         }
 
         @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+            guard !completing else { return }
             let point = gesture.location(in: self)
             switch gesture.state {
             case .began:
+                video.removeAnimation(forKey: "zoom")
                 startZoom = zoom
-                // 保存双指中心对应的视频坐标，手指移动时保持该点跟随。
                 pinchAnchor = CGPoint(x: (point.x - bounds.midX - offset.x) / zoom,
                                       y: (point.y - bounds.midY - offset.y) / zoom)
             case .changed:
@@ -708,34 +1061,88 @@ private struct VideoCanvas: UIViewRepresentable {
                                  y: point.y - bounds.midY - pinchAnchor.y * zoom)
                 apply()
             case .ended, .cancelled:
-                if abs(zoom - 1) < 0.03 { reset() }
+                if zoom < 1.03 { reset() }
             default: break
             }
         }
 
+        // 分页只移动当前图层和相邻缩略图，确认切换后才打开下一条视频。
+        private func slide(_ dx: CGFloat) {
+            let direction = dx < 0 ? 1 : -1
+            let distance = bounds.width + 12
+            if direction != adjacent {
+                adjacent = direction
+                let (exists, image) = neighbor?(direction) ?? (false, nil)
+                canStep = exists
+                neighborView.image = image
+                neighborView.frame = bounds.offsetBy(dx: CGFloat(direction) * distance, dy: 0)
+                neighborView.isHidden = !exists
+            }
+            guard !UIAccessibility.isReduceMotionEnabled else { return }
+            let x = canStep ? min(distance, max(-distance, dx)) : dx * 0.14
+            track.transform = CGAffineTransform(translationX: x, y: 0)
+        }
+
         @objc private func pan(_ gesture: UIPanGestureRecognizer) {
+            guard !completing else { return }
             let delta = gesture.translation(in: self)
+            let velocity = gesture.velocity(in: self)
             switch gesture.state {
-            case .began: panStart = offset
-            case .changed where zoom != 1:
-                offset = CGPoint(x: panStart.x + delta.x, y: panStart.y + delta.y)
-                apply()
-            case .ended where zoom == 1:
-                if let step, let close {
-                    finishMovieDrag(CGSize(width: delta.x, height: delta.y), step: step, close: close)
+            case .began:
+                video.removeAnimation(forKey: "zoom")
+                panStart = offset
+                if zoom > 1 { drag = .pan }
+                else if abs(velocity.x) > abs(velocity.y) * 1.15 { drag = .horizontal }
+                else if velocity.y > abs(velocity.x) * 1.15 { drag = .down }
+                else { drag = nil }
+            case .changed:
+                switch drag {
+                case .pan:
+                    offset = CGPoint(x: panStart.x + delta.x, y: panStart.y + delta.y)
+                    apply()
+                case .horizontal:
+                    slide(delta.x)
+                case .down where !UIAccessibility.isReduceMotionEnabled:
+                    let dy = max(0, delta.y)
+                    track.transform = CGAffineTransform(translationX: 0, y: dy * 0.75)
+                    track.alpha = 1 - min(0.45, dy / max(1, bounds.height))
+                default: break
+                }
+            case .ended, .cancelled, .failed:
+                defer { drag = nil }
+                let ended = gesture.state == .ended
+                if drag == .horizontal { slide(delta.x) }
+                if ended, drag == .down, delta.y > 85 || (delta.y > 32 && velocity.y > 720) {
+                    close?()
+                    return
+                }
+                guard drag == .horizontal || drag == .down else { return }
+                let flip = ended && drag == .horizontal && canStep &&
+                    (abs(delta.x) > min(100, bounds.width * 0.19) ||
+                     (abs(delta.x) > 24 && velocity.x * CGFloat(adjacent) < -650))
+                let target = flip ? -CGFloat(adjacent) * (bounds.width + 12) : 0
+                completing = flip
+                UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.18,
+                               delay: 0, options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]) {
+                    self.track.transform = CGAffineTransform(translationX: target, y: 0)
+                    self.track.alpha = 1
+                } completion: { [weak self] _ in
+                    guard let self else { return }
+                    if flip { self.step?(self.adjacent) }
                 }
             default: break
             }
         }
 
+        override func accessibilityActivate() -> Bool { toggle?(); return true }
         @objc private func singleTap() { toggle?() }
 
         @objc private func doubleTap(_ gesture: UITapGestureRecognizer) {
-            guard zoom == 1 else { reset(); return }
+            guard zoom == 1 else { reset(animated: true); return }
             let point = gesture.location(in: self)
             zoom = 2.5
             offset = CGPoint(x: (bounds.midX - point.x) * zoom, y: (bounds.midY - point.y) * zoom)
-            apply()
+            apply(animated: true)
         }
     }
 }
@@ -746,18 +1153,33 @@ private struct SMBPhoto: View {
     let zoomChanged: (Bool) -> Void
     @State private var image: UIImage?
     @State private var failure: String?
+    @State private var attempt = 0
 
     var body: some View {
-        Group {
-            if let image { ZoomPhoto(image: image, zoomChanged: zoomChanged) }
-            else if let failure { Text(failure).padding() }
-            else { ProgressView() }
+        let preview = image ?? folder.thumbnails.get(folder.thumbnailKey(item))?.image
+        ZStack {
+            if let preview { ZoomPhoto(image: preview, zoomChanged: zoomChanged) }
+            if let failure {
+                VStack(spacing: 12) {
+                    Text(failure).multilineTextAlignment(.center)
+                    Button("重试") { attempt += 1 }.buttonStyle(.bordered)
+                }
+                .padding().background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .padding()
+            } else if preview == nil { ProgressView() }
         }
-        .task {
+        .task(id: attempt) {
             guard image == nil else { return }
-            do { image = try await photoImage(folder, item, pixels: 3840) }
-            catch { if !Task.isCancelled { failure = error.localizedDescription } }
+            failure = nil
+            do {
+                let decoded = try await photoImage(folder, item, pixels: 3840)
+                try Task.checkCancellation()
+                image = decoded
+            } catch {
+                if !Task.isCancelled { failure = error.localizedDescription }
+            }
         }
+        .onDisappear { image = nil }
     }
 }
 
@@ -765,13 +1187,89 @@ private struct ZoomPhoto: UIViewRepresentable {
     let image: UIImage
     let zoomChanged: (Bool) -> Void
 
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        let photo = UIImageView()
-        var zoomChanged: ((Bool) -> Void)?
+    final class PhotoScrollView: UIScrollView, UIScrollViewDelegate {
+        private let photo = UIImageView()
+        private var viewport = CGSize.zero
+        private var focus = CGPoint(x: 0.5, y: 0.5)
+        private var fitting = false
         private var zoomed = false
+        var zoomChanged: ((Bool) -> Void)?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            delegate = self
+            maximumZoomScale = 6
+            bouncesZoom = false
+            contentInsetAdjustmentBehavior = .never
+            showsVerticalScrollIndicator = false
+            showsHorizontalScrollIndicator = false
+            photo.contentMode = .scaleAspectFit
+            addSubview(photo)
+            let tap = UITapGestureRecognizer(target: self, action: #selector(doubleTap))
+            tap.numberOfTapsRequired = 2
+            addGestureRecognizer(tap)
+        }
+
+        required init?(coder: NSCoder) { fatalError() }
+
+        func display(_ image: UIImage) {
+            guard photo.image !== image else { return }
+            if photo.image != nil, window != nil, !UIAccessibility.isReduceMotionEnabled {
+                let fade = CATransition()
+                fade.type = .fade
+                fade.duration = 0.16
+                photo.layer.add(fade, forKey: "detail")
+            }
+            photo.image = image
+            fitImage()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            if viewport != bounds.size { fitImage() }
+        }
+
+        // 只缩放实际图像区域，避免将横图上下或长图左右的黑边也放大、滚动。
+        private func fitImage() {
+            guard !fitting, let image = photo.image, bounds.width > 0, bounds.height > 0 else { return }
+            let size = AVMakeRect(aspectRatio: image.size, insideRect: bounds).size
+            // 高清图替换缩略图时忽略取整误差，避免打断正在进行的手势。
+            if viewport == bounds.size, abs(size.width - photo.bounds.width) < 1,
+               abs(size.height - photo.bounds.height) < 1 { return }
+            fitting = true
+            defer { fitting = false }
+            let scale = zoomScale
+            viewport = bounds.size
+            setZoomScale(1, animated: false)
+            photo.frame = CGRect(origin: .zero, size: size)
+            contentSize = size
+            if scale > 1 { setZoomScale(scale, animated: false) }
+            centerImage()
+            // 旋转或替换图片时，尽量让原来屏幕中心的像素仍在中心。
+            func offset(_ fraction: CGFloat, _ extent: CGFloat, _ window: CGFloat) -> CGFloat {
+                if extent <= window { return (extent - window) / 2 }
+                return min(extent - window, max(0, fraction * extent - window / 2))
+            }
+            contentOffset = CGPoint(x: offset(focus.x, photo.frame.width, viewport.width),
+                                    y: offset(focus.y, photo.frame.height, viewport.height))
+        }
+
+        private func centerImage() {
+            let x = max(0, (bounds.width - photo.frame.width) / 2)
+            let y = max(0, (bounds.height - photo.frame.height) / 2)
+            let inset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+            if contentInset != inset { contentInset = inset }
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard !fitting, viewport == bounds.size, photo.frame.width > 0, photo.frame.height > 0 else { return }
+            focus = CGPoint(x: bounds.midX / photo.frame.width, y: bounds.midY / photo.frame.height)
+        }
 
         func scrollViewDidZoom(_ scrollView: UIScrollView) {
-            let active = scrollView.zoomScale > scrollView.minimumZoomScale + 0.01
+            guard !fitting else { return }
+            centerImage()
+            let active = zoomScale > minimumZoomScale + 0.01
             if zoomed != active {
                 zoomed = active
                 zoomChanged?(active)
@@ -780,42 +1278,171 @@ private struct ZoomPhoto: UIViewRepresentable {
 
         func viewForZooming(in scrollView: UIScrollView) -> UIView? { photo }
 
-        @objc func doubleTap(_ gesture: UITapGestureRecognizer) {
-            guard let view = gesture.view as? UIScrollView else { return }
-            if view.zoomScale > 1 { view.setZoomScale(1, animated: true); return }
+        @objc private func doubleTap(_ gesture: UITapGestureRecognizer) {
+            let animate = !UIAccessibility.isReduceMotionEnabled
+            if zoomed { setZoomScale(1, animated: animate); return }
             let point = gesture.location(in: photo)
-            let size = CGSize(width: view.bounds.width / 2.5, height: view.bounds.height / 2.5)
-            view.zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
-                                 width: size.width, height: size.height), animated: true)
+            let scale = min(maximumZoomScale, max(2.5, bounds.width / max(1, photo.bounds.width)))
+            let size = CGSize(width: bounds.width / scale, height: bounds.height / scale)
+            zoom(to: CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2,
+                            width: size.width, height: size.height), animated: animate)
         }
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> UIScrollView {
-        let scroll = UIScrollView()
-        context.coordinator.zoomChanged = zoomChanged
-        scroll.delegate = context.coordinator
-        scroll.maximumZoomScale = 6
-        scroll.showsVerticalScrollIndicator = false
-        scroll.showsHorizontalScrollIndicator = false
-        let photo = context.coordinator.photo
-        photo.image = image
-        photo.contentMode = .scaleAspectFit
-        photo.frame = scroll.bounds
-        photo.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        scroll.addSubview(photo)
-        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.doubleTap))
-        tap.numberOfTapsRequired = 2
-        scroll.addGestureRecognizer(tap)
-        return scroll
-    }
-    func updateUIView(_ scroll: UIScrollView, context: Context) {
-        context.coordinator.zoomChanged = zoomChanged
+    func makeUIView(context: Context) -> PhotoScrollView { PhotoScrollView(frame: .zero) }
+
+    func updateUIView(_ scroll: PhotoScrollView, context: Context) {
+        scroll.zoomChanged = zoomChanged
+        scroll.display(image)
     }
 
-    static func dismantleUIView(_ scroll: UIScrollView, coordinator: Coordinator) {
-        if scroll.zoomScale > 1 { coordinator.zoomChanged?(false) }
+    static func dismantleUIView(_ scroll: PhotoScrollView, coordinator: ()) {
+        if scroll.zoomScale > 1 { scroll.zoomChanged?(false) }
+        scroll.zoomChanged = nil
     }
+}
+
+// PDF 的索引常在文件末尾。让 Core Graphics 按需读取索引和第一页，不下载整本书。
+private final class PDFCoverSource: @unchecked Sendable {
+    private let folder: SMBFolder
+    private let item: SMBEntry
+    private let progress = Progress(totalUnitCount: 1)
+    // 同一 provider 可能从多个线程回调，分块缓存和失败状态共用这一把锁。
+    private let lock = NSLock()
+    private var blocks: [Int64: Data] = [:]
+    private var failed = false
+
+    init(_ folder: SMBFolder, _ item: SMBEntry) {
+        self.folder = folder
+        self.item = item
+    }
+
+    func thumbnail() async -> UIImage? {
+        guard item.size > 0 else { return nil }
+        // CGDataProvider 的回调必须同步返回。只在后台 GCD 线程等待读取，避开主线程和 Swift 协作线程池。
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: autoreleasepool { self.render() })
+                }
+            }
+        } onCancel: { progress.cancel() }
+    }
+
+    private func copy(_ target: UnsafeMutableRawPointer, from offset: Int64, count: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed, offset >= 0, offset < item.size else { return 0 }
+        let length = min(count, Int(item.size - offset))
+        let blockSize: Int64 = 256 * 1024
+        var copied = 0
+        while copied < length {
+            guard !progress.isCancelled else { return 0 }
+            let position = offset + Int64(copied)
+            let base = position - position % blockSize
+            if blocks[base] == nil {
+                // 单个封面最多取 32 MiB。异常文件、断线或取消时不缓存残缺渲染。
+                guard blocks.count < 128 else { failed = true; return 0 }
+                let range = base..<(base + min(blockSize, item.size - base))
+                let result = ReadResult()
+                let read = Task.detached(priority: .utility) { [folder, item] in
+                    result.data = try? await folder.read(item, range: range)
+                    result.ready.signal()
+                }
+                while result.ready.wait(timeout: .now() + .milliseconds(100)) == .timedOut {
+                    if progress.isCancelled { read.cancel(); return 0 }
+                }
+                guard let data = result.data, data.count == range.count else { failed = true; return 0 }
+                blocks[base] = data
+            }
+            guard let data = blocks[base] else { return 0 }
+            let start = Int(position - base)
+            let size = min(length - copied, data.count - start)
+            data.copyBytes(to: target.advanced(by: copied).assumingMemoryBound(to: UInt8.self),
+                           from: start..<(start + size))
+            copied += size
+        }
+        return copied
+    }
+
+    private final class ReadResult {
+        let ready = DispatchSemaphore(value: 0)
+        var data: Data?
+    }
+
+    private func render() -> UIImage? {
+        var callbacks = CGDataProviderDirectCallbacks(
+            version: 0, getBytePointer: nil, releaseBytePointer: nil,
+            getBytesAtPosition: { info, buffer, offset, count in
+                guard let info else { return 0 }
+                return Unmanaged<PDFCoverSource>.fromOpaque(info).takeUnretainedValue()
+                    .copy(buffer, from: offset, count: count)
+            },
+            releaseInfo: { info in
+                if let info { Unmanaged<PDFCoverSource>.fromOpaque(info).release() }
+            })
+        let ref = Unmanaged.passRetained(self)
+        guard let provider = CGDataProvider(directInfo: ref.toOpaque(), size: item.size, callbacks: &callbacks)
+        else { ref.release(); return nil }
+        guard !progress.isCancelled, let document = CGPDFDocument(provider),
+              document.isUnlocked, let page = document.page(at: 1) else { return nil }
+        let box = page.getBoxRect(.cropBox)
+        let edge = max(box.width, box.height)
+        guard !box.isEmpty, edge.isFinite, edge > 0 else { return nil }
+        let rotated = page.rotationAngle % 180 != 0
+        let width = max(1, Int((420 * ((rotated ? box.height : box.width) / edge)).rounded()))
+        let height = max(1, Int((420 * ((rotated ? box.width : box.height) / edge)).rounded()))
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        context.setFillColor(gray: 1, alpha: 1)
+        context.fill(rect)
+        context.concatenate(page.getDrawingTransform(.cropBox, rect: rect, rotate: 0, preserveAspectRatio: true))
+        context.drawPDFPage(page)
+        lock.lock()
+        defer { lock.unlock() }
+        guard !failed, !progress.isCancelled, let image = context.makeImage() else { return nil }
+        return UIImage(cgImage: image)
+    }
+}
+
+private struct SMBPDFView: UIViewRepresentable {
+    let document: PDFDocument
+    let toggleControls: () -> Void
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        let toggle: () -> Void
+        init(toggle: @escaping () -> Void) { self.toggle = toggle }
+        @objc func tapped() { toggle() }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                               shouldRequireFailureOf other: UIGestureRecognizer) -> Bool {
+            (other as? UITapGestureRecognizer)?.numberOfTapsRequired == 2
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(toggle: toggleControls) }
+
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.backgroundColor = .systemGray5
+        view.overrideUserInterfaceStyle = .light
+        view.document = document
+        view.autoScales = true
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
+        return view
+    }
+
+    func updateUIView(_ view: PDFView, context: Context) {}
 }
 
 private struct SMBQuickLook: UIViewControllerRepresentable {
