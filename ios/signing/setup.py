@@ -65,7 +65,8 @@ def setup(args):
         if previous_source.exists():
             previous_source.rename(work / "previous-source")
         snapshot.rename(previous_source)
-        shutil.copyfile(Path(__file__).with_name("renew.py"), BASE / "renew.py")
+        for script in ("signing_guard.py", "renew.py"):
+            shutil.copyfile(Path(__file__).with_name(script), BASE / script)
         (BASE / "config.json").write_text(json.dumps(config) + "\n")
         provisioned_at = signing_profile["CreationDate"]
         installed_day = provisioned_at.replace(tzinfo=expiry(signing_profile).tzinfo).astimezone().date()
@@ -78,7 +79,7 @@ def setup(args):
         log_path = str(BASE / "renewal.log")
         agent.write_bytes(plistlib.dumps({
             "Label": LABEL,
-            "ProgramArguments": ["/usr/bin/python3", str(BASE / "renew.py")],
+            "ProgramArguments": ["/usr/bin/python3", str(BASE / "renew.py"), "--wait-for-unlock"],
             "RunAtLoad": True,
             "StartCalendarInterval": [{"Hour": hour, "Minute": 0} for hour in range(6, 23, 2)],
             "StandardOutPath": log_path,

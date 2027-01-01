@@ -2,6 +2,7 @@
 """Renew the signed Podcast app on the paired iPhone when the app is closed or its profile is nearly expired."""
 
 import argparse
+import signing_guard
 import hashlib
 import shutil
 import uuid
@@ -42,13 +43,13 @@ class ManualAction(ValueError):
 def notify_once(action):
     marker = BASE / f"notified-{action.reason}"
     try:
-        if marker.exists():
+        if marker.exists() and dt.date.fromtimestamp(marker.stat().st_mtime) == dt.date.today():
             return
         notifier = shutil.which("terminal-notifier", path="/opt/homebrew/bin:/usr/local/bin")
         if not notifier:
             raise FileNotFoundError("terminal-notifier is not installed")
         options = ["-activate", "com.apple.dt.Xcode"] if action.reason == "account" else []
-        run(notifier, "-group", NOTIFICATION_GROUP, "-title", "播客自动续签",
+        run(notifier, "-group", NOTIFICATION_GROUP, "-title", "Feed 自动续签",
             "-message", str(action), *options, timeout=15)
         marker.touch()
         log(f"Submitted macOS notification for {action.reason}.")
@@ -67,6 +68,8 @@ def clear_notice(*reasons):
 def check_signing_errors(details):
     # Only use explicit diagnostics from the current failed Xcode invocation.
     for line in details.lower().splitlines():
+        if "dvtdeveloperaccountmanager" in line and "failed to load credentials" in line:
+            raise ManualAction("account", "Xcode 无法读取钥匙串凭据，请解锁 Mac 并检查 Apple Accounts。")
         if "error:" not in line:
             continue
         if any(text in line for text in ("no accounts:", "no account for team",
@@ -126,6 +129,7 @@ def checked_build(config, work, minimum_expiry):
                     continue
         # A Personal Team's device registration may expire along with the profile.
         derived = work / "derived"
+        signing_guard.require_unlocked()
         with (BASE / "xcodebuild.log").open("w") as log_file:
             run("/usr/bin/xcodebuild", "-project", str(BASE / "source/ios/Podcast.xcodeproj"),
                 "-scheme", "Podcast", "-configuration", "Debug",
@@ -280,6 +284,9 @@ def main(prepare_only, record=None):
         log("Today's signed installation is already recorded.")
         return
 
+    if not prepare_only and not signing_guard.due(remaining):
+        log("签名有效期超过 72 小时，本次无需构建。")
+        return
     urgent = remaining <= dt.timedelta(hours=24)
 
     with tempfile.TemporaryDirectory(prefix="renew-", dir=BASE) as path:
@@ -291,7 +298,8 @@ def main(prepare_only, record=None):
         if not prepare_only and urgent:
             log("The profile has at most 24 hours left. Proceeding with an urgent renewal.")
 
-        donor = checked_build(config, work, minimum_expiry)
+        with signing_guard.signing_session(BASE, log):
+            donor = checked_build(config, work, minimum_expiry)
         app = resign(config, work, installed_state, donor)
         new_path = app / "embedded.mobileprovision"
         new_profile = profile(new_path)
@@ -313,7 +321,12 @@ def main(prepare_only, record=None):
         run("/usr/bin/xcrun", "devicectl", "device", "install", "app",
             "--device", config["device_udid"], "--timeout", "120", str(app),
             env=xcode_environment(config), timeout=135)
-        app_url = installed_app(config, work)["url"]
+        refreshed = installed_app(config, work)
+        app_url = refreshed["url"]
+        info = plistlib.loads((app / "Info.plist").read_bytes())
+        if (app_url == installed_url or refreshed["version"] != info["CFBundleShortVersionString"]
+                or refreshed["bundleVersion"] != info["CFBundleVersion"]):
+            raise ValueError("未能核实手机上新安装的版本，请检查安装记录。")
         new_state = BASE / "installed.next"
         new_state.write_text(json.dumps({
             "expires": new_expiry.isoformat(),
@@ -322,11 +335,14 @@ def main(prepare_only, record=None):
             "last_install_day": dt.datetime.now().astimezone().date().isoformat(),
         }) + "\n")
         new_state.replace(STATE)
+        clear_notice("urgent")
         log("Renewed and installed Podcast on the paired iPhone.")
 
 
 if __name__ == "__main__":
+    os.umask(0o077)
     parser = argparse.ArgumentParser()
+    parser.add_argument("--wait-for-unlock", action="store_true", help="供定时任务使用，锁屏时等待解锁")
     parser.add_argument("--prepare-only", action="store_true", help="test signing without installing")
     parser.add_argument("--record", type=Path, help="record a known installed local build")
     args = parser.parse_args()
@@ -337,9 +353,17 @@ if __name__ == "__main__":
             log("Another signing check is already running.")
             raise SystemExit(0)
         try:
-            main(args.prepare_only, args.record)
+            with signing_guard.device_slot(args.wait_for_unlock, log):
+                main(args.prepare_only, args.record)
         except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as error:
             log(f"Renewal deferred: {error}. See xcodebuild.log for signing details.")
             if isinstance(error, ManualAction) and not (args.prepare_only or args.record):
                 notify_once(error)
+            elif not (args.prepare_only or args.record):
+                try:
+                    expiry_time = dt.datetime.fromisoformat(json.loads(STATE.read_text())["expires"])
+                    if expiry_time - dt.datetime.now(dt.timezone.utc) <= dt.timedelta(hours=24):
+                        notify_once(ManualAction("urgent", "签名即将或已经过期。请解锁 Mac 并连接 iPhone，检查续签日志。"))
+                except (OSError, KeyError, ValueError):
+                    pass
             raise SystemExit(1)
