@@ -8,13 +8,12 @@ struct ReaderDetail: View {
     let snapshot: ReaderArticle
     @ObservedObject var store: ReaderStore
     @State private var opened = false
-    @State private var browser: ArticleLink?
 
     var body: some View {
         let feed = store.feeds.first { $0.url == snapshot.feedURL }
         let article = feed?.articles.first { $0.guid == snapshot.guid } ?? snapshot
         ArticleWebView(article: article, source: feed?.title.displayText ?? "",
-                       sourceURL: feed?.sourceURL, browser: $browser)
+                       sourceURL: feed?.sourceURL)
             .id(article.id)
             .navigationTitle(feed?.title.displayText ?? "文章")
             .navigationBarTitleDisplayMode(.inline)
@@ -28,9 +27,6 @@ struct ReaderDetail: View {
                     .accessibilityValue(article.isRead ? "已读" : "未读")
                 }
             }
-            .fullScreenCover(item: $browser) { link in
-                ArticleBrowser(url: link.url).ignoresSafeArea()
-            }
             .onAppear {
                 if !opened {
                     opened = true
@@ -38,24 +34,6 @@ struct ReaderDetail: View {
                 }
             }
     }
-}
-
-private struct ArticleLink: Identifiable {
-    let url: URL
-    var id: URL { url }
-}
-
-private struct ArticleBrowser: UIViewControllerRepresentable {
-    let url: URL
-
-    func makeUIViewController(context: Context) -> SFSafariViewController {
-        let view = SFSafariViewController(url: url)
-        view.preferredControlTintColor = UIColor(Color.podcast)
-        view.dismissButtonStyle = .done
-        return view
-    }
-
-    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
 }
 
 // 只有影响正文展示的属性参与比较。切换已读、星标时保留阅读位置和正在播放的媒体。
@@ -227,9 +205,8 @@ private struct ArticleWebView: UIViewControllerRepresentable {
     let article: ReaderArticle
     let source: String
     let sourceURL: URL?
-    @Binding var browser: ArticleLink?
 
-    func makeCoordinator() -> Coordinator { Coordinator(browser: $browser) }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIViewController(context: Context) -> ArticleController {
         let configuration = WKWebViewConfiguration()
@@ -343,9 +320,6 @@ private struct ArticleWebView: UIViewControllerRepresentable {
         private var recovery: (offset: CGFloat, loading: Bool)?
         var active = false
         weak var host: ArticleController?
-        let browser: Binding<ArticleLink?>
-
-        init(browser: Binding<ArticleLink?>) { self.browser = browser }
 
         func display(_ page: ReaderArticlePage, in webView: WKWebView) {
             if self.page != nil {
@@ -429,7 +403,7 @@ private struct ArticleWebView: UIViewControllerRepresentable {
             } else {
                 decisionHandler(.cancel)
                 if action.navigationType == .linkActivated, let link = ReaderSource.webURL(url?.absoluteString) {
-                    browser.wrappedValue = ArticleLink(url: link)
+                    host?.openBrowser(link)
                 }
             }
         }
@@ -508,6 +482,15 @@ private final class ArticleController: UIViewController {
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         (webView.navigationDelegate as? ArticleWebView.Coordinator)?.restoreIfNeeded()
+    }
+
+    func openBrowser(_ url: URL) {
+        guard viewIfLoaded?.window != nil, presentedViewController == nil else { return }
+        // 直接呈现 Safari，让系统的侧滑手势控制整个退出转场。
+        let browser = SFSafariViewController(url: url)
+        browser.preferredControlTintColor = UIColor(Color.podcast)
+        browser.dismissButtonStyle = .done
+        present(browser, animated: true)
     }
 
     func play(url: URL, position: Double, rate: Float, index: Int, embedded: Bool,

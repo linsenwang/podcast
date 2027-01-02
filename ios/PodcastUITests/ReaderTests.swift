@@ -417,8 +417,25 @@ final class ReaderTests: XCTestCase {
         let done = app.buttons.matching(NSPredicate(format: "label IN %@", ["完成", "Done", "关闭", "Close"])).firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 6))
         XCTAssertEqual(app.state, .runningForeground)
+        let forecast = app.webViews.staticTexts["今日潮汐"].firstMatch
+        XCTAssertTrue(forecast.waitForExistence(timeout: 5))
         capture("ReaderInAppBrowser")
-        done.tap()
+
+        // 从屏幕左缘慢拖并停住，分别验证取消和完成返回。
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.5))
+        let partial = app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        edge.press(forDuration: 0.05, thenDragTo: partial, withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(done.isHittable)
+        let across = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+        edge.press(forDuration: 0.05, thenDragTo: across, withVelocity: .slow, thenHoldForDuration: 0.3)
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(link.waitForExistence(timeout: 5))
+
+        link.tap()
+        XCTAssertTrue(forecast.waitForExistence(timeout: 5))
+        XCTAssertTrue(done.waitForExistence(timeout: 6))
+        done.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 5))
         XCTAssertTrue(link.waitForExistence(timeout: 5))
         XCTAssertEqual(app.navigationBars.buttons["reader.read"].value as? String, "已读")
     }
